@@ -5050,6 +5050,16 @@ pub fn informatech_boite_refus(err: &hbb_common::anyhow::Error) -> Option<(&'sta
         .map(|r| (crate::common::TITRE_REFUS_IDENTITE, r.to_string()))
 }
 
+/// InformaTech (Argos P5 on 25548c00): a connection error to the user, the refusal box for a `RefusIdentite` (no
+/// « Connection Error », so no retry), upstream's `on_establish_connection_error` for anything else. For the callers
+/// that hold an `Interface` (port forwards and tunnels); the session's io_loop does the same inline.
+pub fn informatech_erreur_connexion(interface: &impl Interface, err: &hbb_common::anyhow::Error) {
+    match informatech_boite_refus(err) {
+        Some((titre, texte)) => interface.msgbox("error", titre, &texte, ""),
+        None => interface.on_establish_connection_error(err.to_string()),
+    }
+}
+
 /// Keycode for key events.
 #[derive(Clone, Debug)]
 pub enum Key {
@@ -6123,6 +6133,62 @@ mod informatech_s086_refus_p3 {
         assert!(informatech_boite_refus(&relaye).is_some());
         let avec_contexte = Err::<(), _>(informatech_refus_sans_chiffrement("x")).context("relay").unwrap_err();
         assert!(informatech_boite_refus(&avec_contexte).is_some());
+    }
+}
+
+#[cfg(test)]
+mod informatech_p5_tunnel_refus {
+    use super::*;
+    use crate::common::{informatech_refus_sans_chiffrement, TEXTE_REFUS_IDENTITE, TITRE_REFUS_IDENTITE};
+
+    /// Records every box it is asked to show.
+    #[derive(Clone, Default)]
+    struct Fenetre {
+        lc: Arc<RwLock<LoginConfigHandler>>,
+        boites: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl Interface for Fenetre {
+        fn send(&self, _data: Data) {}
+        fn msgbox(&self, _msgtype: &str, title: &str, text: &str, _link: &str) {
+            self.boites.lock().unwrap().push((title.to_owned(), text.to_owned()));
+        }
+        fn handle_login_error(&self, _err: &str) -> bool {
+            false
+        }
+        fn handle_peer_info(&self, _pi: PeerInfo) {}
+        fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
+        async fn handle_hash(&self, _pass: &str, _hash: Hash, _peer: &mut Stream) -> bool {
+            false
+        }
+        async fn handle_login_from_ui(&self, _u: String, _p: String, _pw: String, _r: bool, _peer: &mut Stream) {}
+        async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
+        fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
+            self.lc.clone()
+        }
+    }
+
+    /// Argos P5: a refused tunnel gets the refusal box, never « Connection Error » (which brings the retry back);
+    /// any other error keeps upstream's box.
+    #[test]
+    fn informatech_tunnel_refusal_gets_the_refusal_box() {
+        let f = Fenetre::default();
+        informatech_erreur_connexion(&f, &informatech_refus_sans_chiffrement("p5 test"));
+        informatech_erreur_connexion(&f, &anyhow!("Connection reset"));
+        let boites = f.boites.lock().unwrap().clone();
+        assert_eq!(boites.len(), 2, "{boites:?}");
+        assert_eq!(boites[0], (TITRE_REFUS_IDENTITE.to_owned(), TEXTE_REFUS_IDENTITE.to_owned()));
+        assert_eq!(boites[1].0, "Connection Error");
+    }
+
+    /// Pinned at the source: port_forward.rs reports a connection error only through `informatech_erreur_connexion`,
+    /// so an upstream merge that puts the bare call back fails here.
+    #[test]
+    fn informatech_port_forward_never_calls_the_bare_error_box() {
+        let source = include_str!("port_forward.rs");
+        assert!(!source.contains(".on_establish_connection_error("), "port_forward.rs bypasses the refusal box");
+        assert_eq!(source.matches("informatech_erreur_connexion(").count(), 2);
     }
 }
 
