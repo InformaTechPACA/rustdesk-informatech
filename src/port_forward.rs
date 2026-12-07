@@ -134,7 +134,7 @@ pub async fn listen(
                         break;
                     }
                     Err(err) => {
-                        interface.on_establish_connection_error(err.to_string());
+                        informatech_erreur_connexion(&interface, &err);
                     }
                     _ => {}
                 }
@@ -385,7 +385,7 @@ async fn establish_tunnel(
         }
         Err(err) => {
             tunnel.set_failed();
-            interface.on_establish_connection_error(err.to_string());
+            informatech_erreur_connexion(interface, &err);
         }
         _ => tunnel.set_failed(),
     }
