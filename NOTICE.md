@@ -11,7 +11,7 @@ under the **GNU Affero General Public License v3.0** (see `LICENCE`). This fork 
 - All original copyright notices are kept. OPMD is **not** affiliated with, endorsed or supported by RustDesk;
   « RustDesk » and its logo are not used as our brand.
 - Corresponding source for any OPMD build we distribute: the tag of that version in this repository
-  (e.g. <https://github.com/Arkahos/rustdesk-informatech/tree/opmd-v0.1.1>).
+  (e.g. <https://github.com/InformaTechPACA/rustdesk-informatech/tree/opmd-v0.1.1>).
 
 ## Our modifications (vs RustDesk 1.5.0)
 

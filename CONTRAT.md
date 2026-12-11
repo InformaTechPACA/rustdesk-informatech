@@ -15,10 +15,10 @@ télécharger, l'installer en silencieux, le détecter et le piloter.
 
 | | |
 |---|---|
-| Dépôt (public, AGPL-3.0) | https://github.com/Arkahos/rustdesk-informatech |
+| Dépôt (public, AGPL-3.0) | https://github.com/InformaTechPACA/rustdesk-informatech |
 | Branche de travail | `informatech` (depuis le tag amont `1.5.0`) |
 | Tag de release | `opmd-vX.Y.Z` (workflow `informatech-release.yml`) ; en cours : `opmd-v0.1.1` |
-| Page de release | https://github.com/Arkahos/rustdesk-informatech/releases/tag/opmd-v0.1.1 |
+| Page de release | https://github.com/InformaTechPACA/rustdesk-informatech/releases/tag/opmd-v0.1.1 |
 
 ### Fichiers de la release (nommage figé dans le workflow)
 
@@ -29,7 +29,7 @@ télécharger, l'installer en silencieux, le détecter et le piloter.
 
 **URL de téléchargement directe de l'exe** :
 ```
-https://github.com/Arkahos/rustdesk-informatech/releases/download/opmd-v0.1.1/OPMD-0.1.1-x86_64.exe
+https://github.com/InformaTechPACA/rustdesk-informatech/releases/download/opmd-v0.1.1/OPMD-0.1.1-x86_64.exe
 ```
 
 SHA-256 of OPMD 0.1.1 (engine 52c74700, run 39014047263, pinned 17/10/2026):
