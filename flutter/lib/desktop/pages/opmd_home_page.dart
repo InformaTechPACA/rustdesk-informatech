@@ -7,8 +7,11 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/opmd_fenetres.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 const _nuit = Color(0xFF05060F);
@@ -78,6 +81,12 @@ class _OpmdHomePageState extends State<OpmdHomePage> {
   @override
   void initState() {
     super.initState();
+    rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
+    rustDeskWinManager.setMethodHandler((call, _) => opmdEvenementFenetre(call,
+        evenementMontrer: kWindowEventShow,
+        evenementMasquer: kWindowEventHide,
+        montrer: rustDeskWinManager.registerActiveWindow,
+        masquer: rustDeskWinManager.unregisterActiveWindow));
     gFFI.recentPeersModel.addListener(_maj);
     bind.mainLoadRecentPeers();
     _champ.addListener(_maj);
