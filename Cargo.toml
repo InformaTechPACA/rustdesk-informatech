@@ -253,11 +253,16 @@ webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e
 webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
 webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
 
+# InformaTech: the names Windows shows in the file's Details tab (and that file inspectors read) say what the file is,
+# as Runner.rc does for InformaTech.exe and libs/portable for the setup. In the Flutter build this resource lands on
+# librustdesk.dll, so OriginalFilename names that file. The upstream credit stays in LegalCopyright (AGPL-3.0).
 [package.metadata.winres]
-LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
-ProductName = "RustDesk"
-FileDescription = "RustDesk Remote Desktop"
-OriginalFilename = "rustdesk.exe"
+CompanyName = "InformaTech"
+LegalCopyright = "InformaTech — basé sur RustDesk © Purslane Tech Pte. Ltd. (AGPL-3.0)"
+ProductName = "InformaTech Assistance"
+FileDescription = "InformaTech Assistance"
+InternalName = "librustdesk"
+OriginalFilename = "librustdesk.dll"
 
 [target.'cfg(target_os="windows")'.build-dependencies]
 winres = "0.1"

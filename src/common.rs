@@ -2990,29 +2990,17 @@ pub async fn informatech_close_connections() -> ResultType<()> {
     Ok(())
 }
 
+/// InformaTech: OPMD never takes a custom client config. Upstream reads a `custom.txt` next to the exe (and the
+/// Android/Flutter entry points pass one), verified with upstream's signing key, and applied *after* our defaults on
+/// Windows: a file signed by upstream's generator could have turned our locked settings (server, key, consent
+/// settings) into something else. Our defaults are the whole configuration, so the reader below is off in every
+/// build, and `load_custom_client()` no longer looks for the file at all.
+pub(crate) const INFORMATECH_CLIENT_PERSONNALISE: bool = false;
+
 pub fn load_custom_client() {
     // InformaTech : appliqué dans tous les processus (service, --cm, --tray,
     // UI), car load_custom_client() est le point d'entrée commun de chacun.
     apply_informatech_defaults();
-    #[cfg(debug_assertions)]
-    if let Ok(data) = std::fs::read_to_string("./custom.txt") {
-        read_custom_client(data.trim());
-        return;
-    }
-    let Some(path) = std::env::current_exe().map_or(None, |x| x.parent().map(|x| x.to_path_buf()))
-    else {
-        return;
-    };
-    #[cfg(target_os = "macos")]
-    let path = path.join("../Resources");
-    let path = path.join("custom.txt");
-    if path.is_file() {
-        let Ok(data) = std::fs::read_to_string(&path) else {
-            log::error!("Failed to read custom client config");
-            return;
-        };
-        read_custom_client(&data.trim());
-    }
 }
 
 fn read_custom_client_advanced_settings(
@@ -3092,6 +3080,12 @@ pub fn get_dst_align_rgba() -> usize {
 }
 
 pub fn read_custom_client(config: &str) {
+    if !INFORMATECH_CLIENT_PERSONNALISE {
+        if !config.is_empty() {
+            log::warn!("custom client config ignored: OPMD uses its built-in settings only");
+        }
+        return;
+    }
     let Ok(data) = decode64(config) else {
         log::error!("Failed to decode custom client config");
         return;
@@ -3807,6 +3801,51 @@ mod tests {
         // The « record the session » permission is refused and forced N like the S-072 kinds.
         assert!(informatech_permission_refusee(keys::OPTION_ENABLE_RECORD_SESSION));
         assert!(informatech_permissions_forcees().contains(&keys::OPTION_ENABLE_RECORD_SESSION));
+    }
+
+    /// The body of `pub fn <nom>` in `src` (up to the first line that is a lone `}` at column 0); CRLF-safe.
+    fn corps_de<'a>(src: &'a str, signature: &str) -> &'a str {
+        let debut = src.find(signature).unwrap_or_else(|| panic!("{signature} not found"));
+        let fin = debut + src[debut..].find("\n}").unwrap_or_else(|| panic!("end of {signature}"));
+        &src[debut..fin]
+    }
+
+    #[test]
+    fn informatech_never_takes_a_custom_client_config() {
+        assert!(!INFORMATECH_CLIENT_PERSONNALISE);
+        let src = include_str!("common.rs");
+        // The loader applies our defaults and reads no file.
+        let charge = corps_de(src, "pub fn load_custom_client() {");
+        assert!(charge.contains("apply_informatech_defaults();"));
+        assert!(!charge.contains("custom.txt") && !charge.contains("read_custom_client"), "{charge}");
+        // The reader stops before decoding anything: the guard is its first statement.
+        let lecteur = corps_de(src, "pub fn read_custom_client(config: &str) {");
+        let premiere = lecteur.lines().nth(1).unwrap_or_default().trim();
+        assert_eq!(premiere, "if !INFORMATECH_CLIENT_PERSONNALISE {");
+    }
+
+    #[test]
+    fn informatech_file_details_name_informatech_and_credit_upstream() {
+        // Top crate (lands on librustdesk.dll in the Flutter build): no upstream product name passed off as ours.
+        let cargo = include_str!("../Cargo.toml");
+        let debut = cargo.find("[package.metadata.winres]").expect("winres section");
+        let fin = debut + 1 + cargo[debut + 1..].find("\n[").expect("end of winres section");
+        let winres = &cargo[debut..fin];
+        for attendu in [
+            "CompanyName = \"InformaTech\"",
+            "ProductName = \"InformaTech Assistance\"",
+            "FileDescription = \"InformaTech Assistance\"",
+            "OriginalFilename = \"librustdesk.dll\"",
+            "basé sur RustDesk © Purslane Tech Pte. Ltd. (AGPL-3.0)",
+        ] {
+            assert!(winres.contains(attendu), "{attendu} missing in:\n{winres}");
+        }
+        assert!(!winres.contains("\"RustDesk") && !winres.contains("rustdesk.exe"), "{winres}");
+        // The exe's own resource (Flutter runner) keeps the same names and the same credit.
+        let rc = include_str!("../flutter/windows/runner/Runner.rc");
+        for attendu in ["\"OriginalFilename\", \"InformaTech.exe\"", "\"ProductName\", \"InformaTech Assistance\"", "basé sur RustDesk"] {
+            assert!(rc.contains(attendu), "{attendu} missing in Runner.rc");
+        }
     }
 
     #[test]
