@@ -365,6 +365,8 @@ struct InformatechFenetre {
     verifiee: bool,
 }
 
+/// InformaTech C1 (R10, S-123): `/valide` is asked again this often while a C1 connection is in.
+const INFORMATECH_APPEL_PENDANT: Duration = Duration::from_secs(15);
 /// InformaTech C1 (R7): how long a request window waits for the client.
 const INFORMATECH_FENETRE_MAX: Duration = Duration::from_secs(60);
 
@@ -473,6 +475,12 @@ pub struct Connection {
     informatech_jeton: Option<String>,
     /// InformaTech C1 (R4): when the ping now waiting for its answer was sent, ms since 1970 UTC.
     informatech_ping_ms: u64,
+    /// InformaTech C1 (R10, R12, S-123): when this connection got in through C1, its last confirmation by the server,
+    /// its last `/valide` asked, and the answer still on its way (never awaited in this loop).
+    informatech_debut: Option<Instant>,
+    informatech_confirmee: Option<Instant>,
+    informatech_dernier_appel: Option<Instant>,
+    informatech_appel: Option<tokio::sync::oneshot::Receiver<Option<(String, crate::informatech_acces::Reponse)>>>,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -685,6 +693,10 @@ impl Connection {
             informatech_fenetre: None,
             informatech_jeton: None,
             informatech_ping_ms: 0,
+            informatech_debut: None,
+            informatech_confirmee: None,
+            informatech_dernier_appel: None,
+            informatech_appel: None,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -1262,6 +1274,12 @@ impl Connection {
                     conn.informatech_verifier_hub();
                     if conn.informatech_remplacee() {
                         conn.on_close("informatech: replaced after a drop", false).await;
+                        break;
+                    }
+                    // InformaTech C1 (R10, R12, S-123): the access withdrawn, ended or cut, or 30 minutes of silence.
+                    if let Some(texte) = conn.informatech_pendant() {
+                        conn.send_close_reason_no_retry(texte).await;
+                        conn.on_close("informatech: the access ended during the connection", true).await;
                         break;
                     }
                     if let Some(texte) = conn.informatech_fenetre_a_fermer() {
@@ -2009,9 +2027,11 @@ impl Connection {
             return false;
         }
         self.authorized = true;
-        // InformaTech C1 (R4): past the one door, this connection may be taken over after a drop.
+        // InformaTech C1 (R4): past the one door, this connection may be taken over after a drop. R12: its silence
+        // is counted from now until the server confirms it.
         if let Some(p) = self.informatech_place.as_ref() {
             p.vie().marquer_entree();
+            self.informatech_debut = Some(Instant::now());
         }
         self.unauthorized_id = None;
         // One-time means gone once it has let a peer in, not once that peer
@@ -2966,6 +2986,60 @@ impl Connection {
         }
         #[cfg(not(windows))]
         let _ = (f, reponse, compter);
+    }
+
+    /// InformaTech C1 (R10, R12, S-123), every second while a C1 connection is in: reads the answer on its way, if
+    /// any; asks `/valide` again every 15 s in a task of its own (the loop never waits on the server). Some(text) =
+    /// close it: 410, `fini` or `couper` for the token it holds (a late answer about an older token changes nothing),
+    /// or no confirmation for 30 minutes, counted from the last one or from its start. A stopped agreement sets none
+    /// of the three, so it never closes the connection in progress (test 12).
+    fn informatech_pendant(&mut self) -> Option<&'static str> {
+        let debut = self.informatech_debut?;
+        if !self.authorized {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use crate::informatech_acces::{pendant, silence_trop_long, Suite};
+            use tokio::sync::oneshot::error::TryRecvError;
+            if let Some(rx) = self.informatech_appel.as_mut() {
+                match rx.try_recv() {
+                    Ok(reponse) => {
+                        self.informatech_appel = None;
+                        if let Some((jeton, r)) = reponse {
+                            match pendant(&r, Some(&jeton) == self.informatech_jeton.as_ref()) {
+                                Suite::Fermer(x) => {
+                                    log::info!("informatech: connection closed, the access {}", x.mot());
+                                    return Some(INFORMATECH_TERMINE);
+                                }
+                                Suite::Confirmee => self.informatech_confirmee = Some(Instant::now()),
+                                Suite::Rien => {}
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Closed) => self.informatech_appel = None,
+                }
+            }
+            let derniere = self.informatech_confirmee.map(|t| t.saturating_duration_since(debut).as_secs());
+            if silence_trop_long(derniere, 0, debut.elapsed().as_secs()) {
+                log::info!("informatech: connection closed, no confirmation from the server for 30 minutes");
+                return Some(INFORMATECH_TERMINE);
+            }
+            if self.informatech_appel.is_none()
+                && self.informatech_dernier_appel.map_or(true, |t| t.elapsed() >= INFORMATECH_APPEL_PENDANT)
+            {
+                self.informatech_dernier_appel = Some(Instant::now());
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.informatech_appel = Some(rx);
+                tokio::spawn(async move {
+                    let _ = tx.send(crate::informatech_acces::service::demander_pour_ce_pc().await);
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = debut;
+        None
     }
 
     /// InformaTech C1 (R4): a newcomer took this connection's place after a drop.
@@ -8683,5 +8757,29 @@ mod test {
         assert!(src[message..message + 300].contains("if self.informatech_remplacee() {"));
         let minuterie = place("                    conn.informatech_verifier_hub();\n");
         assert!(src[minuterie..minuterie + 200].contains("if conn.informatech_remplacee() {"));
+    }
+
+    /// InformaTech C1 R10, R12 (S-123; tests 12, 13, 20): during a C1 connection, `/valide` every 15 s in a task of its
+    /// own, read without waiting; closed on 410, `fini` or `couper` for the token it holds, or 30 minutes of silence.
+    #[test]
+    fn informatech_c1_r10_r12_asked_again_during_the_connection() {
+        let tout = include_str!("connection.rs");
+        let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
+        let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
+        let f = place("fn informatech_pendant(&mut self) -> Option<&'static str> {");
+        let corps = &src[f..f + src[f..].find("\n    }\n").expect("end")];
+        assert!(corps.contains("rx.try_recv()"), "never awaited in the loop");
+        // The one `.await` is inside the spawned task.
+        assert_eq!(corps.matches(".await").count(), 1);
+        assert!(corps.find("tokio::spawn(async move {").unwrap() < corps.find(".await").unwrap());
+        assert!(corps.contains("pendant(&r, Some(&jeton) == self.informatech_jeton.as_ref())"));
+        assert!(corps.contains("silence_trop_long(derniere, 0, debut.elapsed().as_secs())"));
+        assert!(corps.contains(">= INFORMATECH_APPEL_PENDANT"));
+        assert!(src.contains("const INFORMATECH_APPEL_PENDANT: Duration = Duration::from_secs(15);"));
+        // Counted from the one door, for C1 connections only; checked every second.
+        let porte = place("        self.authorized = true;\n");
+        assert!(src[porte..porte + 400].contains("self.informatech_debut = Some(Instant::now());"));
+        let minuterie = place("if let Some(texte) = conn.informatech_pendant() {");
+        assert!(minuterie < place("if let Some(texte) = conn.informatech_fenetre_a_fermer() {"));
     }
 }
