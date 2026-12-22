@@ -12,6 +12,14 @@
 //! - Lines (format agreed with Zoro, 17/11; `t` = seconds since 1970 UTC):
 //!   `{"v":1,"evt":"debut","id":"<16 hex>","t":…,"type":"controle","pair":"…","nom":"…","ip":"…"|null,"sessionOuverte":true|false}`
 //!   `{"v":1,"evt":"fin","id":"<same>","t":…}`
+//!   C1 (lot 0 v3, I4; Zoro yes): `debut` also carries `"mode":"clic"|"permanent"`, how THAT connection was let in as
+//!   counted by the last check before `authorized` (R17), never how the PC is set; always written, so no `mode` means
+//!   an older engine. Two more kinds, local only:
+//!   `{"v":1,"evt":"demande","id":"<16 hex>","t":…,"reponse":"acceptee"|"refusee"|"sans_reponse","verifiee":true|false}`,
+//!   one per request window, written when it closes, `t` = when it was SHOWN, `id` = the one its `debut` will carry
+//!   (the session draws it first, and both go through the same queue: `demande` is always before its `debut`);
+//!   `{"v":1,"evt":"essais","t":…,"n":12}`, logins refused without a window (no or wrong password, pause, busy), one
+//!   line an hour at most with their count, no `id`.
 //!   A « debut » with no « fin » means the engine stopped, the PC was cut, or the log went off meanwhile. The engine
 //!   writes a « fin » only after its « debut » (Argos P4-1); one can still stand alone in a file once the one-year
 //!   rule dropped its « debut »: a reader ignores it (Zoro's does). `sessionOuverte` is read when the connection is
@@ -24,7 +32,8 @@
 //! - Best effort: the session's path only drops a message in a bounded queue; a thread of its own writes. A failure
 //!   never blocks, delays or ends a session, and is not retried in a loop.
 //! - The log is the client's record: nothing in the engine removes it (it survives « retirer » and an uninstall).
-//!   Kept lines stay byte-identical; above 256 KB only the most recent lines stay (at most 500).
+//!   Kept lines stay byte-identical; above 256 KB only the most recent lines stay: at most 500 connection lines
+//!   (`debut`, `fin`) and, apart, at most 200 `demande` and `essais` lines, so requests never push connections out.
 //! - Bounded life (Styx 17/11, the log holds the remote side's address): a line older than one year goes the next
 //!   time the file is re-created (service start, or the cap). A clock that reads 0 drops nothing, and a line dated in
 //!   the future is kept.
@@ -43,6 +52,8 @@ pub(crate) const FICHIER: &str = "connexions.jsonl";
 const TEMPORAIRE: &str = "connexions.tmp";
 const MAX_OCTETS: usize = 256 * 1024;
 const LIGNES_GARDEES: usize = 500;
+/// C1 (I4): `demande` and `essais` lines kept apart from the connection lines, above the cap.
+const AUTRES_GARDEES: usize = 200;
 const MAX_LIGNE: usize = 1024;
 const MAX_TEXTE: usize = 64;
 /// Styx 17/11: how long a line may stay in the log, in seconds (365 days).
@@ -97,6 +108,62 @@ struct Debut<'a> {
     ip: Option<&'a str>,
     #[serde(rename = "sessionOuverte")]
     session_ouverte: bool,
+    mode: &'static str,
+}
+
+/// C1 (I4): how a connection was let in, as the last check before `authorized` counted it (R17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The client's click was counted for this connection.
+    Clic,
+    /// Entered on the standing agreement (R9), no click.
+    Permanent,
+}
+
+impl Mode {
+    pub(crate) fn mot(self) -> &'static str {
+        match self {
+            Mode::Clic => "clic",
+            Mode::Permanent => "permanent",
+        }
+    }
+}
+
+/// C1 (I4): how a request window closed. X, Esc, a window gone and the 60 s all read `sans_reponse`, except a
+/// refusal the client made: `refusee`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reponse {
+    Acceptee,
+    Refusee,
+    SansReponse,
+}
+
+impl Reponse {
+    pub(crate) fn mot(self) -> &'static str {
+        match self {
+            Reponse::Acceptee => "acceptee",
+            Reponse::Refusee => "refusee",
+            Reponse::SansReponse => "sans_reponse",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Demande<'a> {
+    v: u8,
+    evt: &'static str,
+    id: &'a str,
+    t: u64,
+    reponse: &'static str,
+    verifiee: bool,
+}
+
+#[derive(Serialize)]
+struct Essais {
+    v: u8,
+    evt: &'static str,
+    t: u64,
+    n: u64,
 }
 
 #[derive(Serialize)]
@@ -170,10 +237,31 @@ fn format_invisible(c: char) -> bool {
     )
 }
 
-pub(crate) fn ligne_debut(id: &str, t: u64, genre: &'static str, pair: &str, nom: &str, ip: &str, session_ouverte: bool) -> String {
+pub(crate) fn ligne_debut(id: &str, t: u64, genre: &'static str, pair: &str, nom: &str, ip: &str, session_ouverte: bool, mode: Mode) -> String {
     let (pair, nom, ip) = (nettoyer(pair), nettoyer(nom), nettoyer(ip));
-    let ligne = Debut { v: 1, evt: "debut", id, t, genre, pair: &pair, nom: &nom, ip: (!ip.is_empty()).then_some(ip.as_str()), session_ouverte };
+    let ligne = Debut { v: 1, evt: "debut", id, t, genre, pair: &pair, nom: &nom, ip: (!ip.is_empty()).then_some(ip.as_str()), session_ouverte, mode: mode.mot() };
     serde_json::to_string(&ligne).unwrap_or_default()
+}
+
+pub(crate) fn ligne_demande(id: &str, t: u64, reponse: Reponse, verifiee: bool) -> String {
+    serde_json::to_string(&Demande { v: 1, evt: "demande", id, t, reponse: reponse.mot(), verifiee }).unwrap_or_default()
+}
+
+pub(crate) fn ligne_essais(t: u64, n: u64) -> String {
+    serde_json::to_string(&Essais { v: 1, evt: "essais", t, n }).unwrap_or_default()
+}
+
+/// A new log id: 16 hex digits from the OS RNG. Drawn by the session before its request window (I4), so the
+/// `demande` line and the `debut` line carry the same one.
+pub(crate) fn nouvel_id() -> String {
+    use hbb_common::rand::{rngs::OsRng, RngCore};
+    let mut octets = [0u8; 8];
+    OsRng.fill_bytes(&mut octets);
+    hex::encode(octets)
+}
+
+pub(crate) fn id_valide(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) fn ligne_fin(id: &str, t: u64) -> String {
@@ -188,10 +276,22 @@ fn instant(l: &[u8]) -> Option<u64> {
     let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(l) else {
         return None;
     };
+    let id = o.get("id").and_then(|v| v.as_str()).is_some_and(id_valide);
     let notre = o.get("v").and_then(|v| v.as_u64()) == Some(1)
-        && matches!(o.get("evt").and_then(|v| v.as_str()), Some("debut") | Some("fin"))
-        && o.get("id").and_then(|v| v.as_str()).is_some_and(|i| i.len() == 16 && i.bytes().all(|b| b.is_ascii_hexdigit()));
+        && match o.get("evt").and_then(|v| v.as_str()) {
+            Some("debut") | Some("fin") | Some("demande") => id,
+            Some("essais") => o.get("n").and_then(|v| v.as_u64()).is_some(),
+            _ => false,
+        };
     o.get("t").and_then(|v| v.as_u64()).filter(|_| notre)
+}
+
+/// A connection line (`debut`, `fin`), as opposed to a `demande` or `essais` line. Only for lines `instant` accepted.
+fn connexion(l: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<serde_json::Value>(l).ok().as_ref().and_then(|o| o.get("evt")).and_then(|v| v.as_str()),
+        Some("debut") | Some("fin")
+    )
 }
 
 /// A line this module could have written: the only ones kept when the file is re-created.
@@ -206,23 +306,33 @@ pub(crate) fn perimee(t: u64, maintenant: u64) -> bool {
 }
 
 /// The content to keep from an existing file: its valid lines that are not older than one year, untouched; when
-/// they weigh more than the cap, only the most recent ones (at most `LIGNES_GARDEES`, and half the cap, so the next
-/// trim is not one line away).
+/// they weigh more than the cap, only the most recent ones: connection lines up to `LIGNES_GARDEES` and half the
+/// cap (so the next trim is not one line away), and apart, `demande` and `essais` lines up to `AUTRES_GARDEES` and
+/// an eighth of the cap, so requests never push a connection out (I4). Kept lines stay in their order.
 pub(crate) fn garder(contenu: &[u8], maintenant: u64) -> Vec<u8> {
     let valides: Vec<&[u8]> =
         contenu.split(|b| *b == b'\n').filter(|l| instant(l).is_some_and(|t| !perimee(t, maintenant))).collect();
     let total: usize = valides.iter().map(|l| l.len() + 1).sum();
-    let mut premier = 0;
+    let mut garde = vec![true; valides.len()];
     if total > MAX_OCTETS {
-        premier = valides.len();
-        let mut octets = 0;
-        while premier > 0 && valides.len() - premier < LIGNES_GARDEES && octets + valides[premier - 1].len() + 1 <= MAX_OCTETS / 2 {
-            premier -= 1;
-            octets += valides[premier].len() + 1;
+        // (lines, bytes) already kept, from the most recent: [connections, others].
+        let mut pris = [(0usize, 0usize); 2];
+        let plafonds = [(LIGNES_GARDEES, MAX_OCTETS / 2), (AUTRES_GARDEES, MAX_OCTETS / 8)];
+        for (i, l) in valides.iter().enumerate().rev() {
+            let k = if connexion(l) { 0 } else { 1 };
+            let (n, octets) = pris[k];
+            let (max_n, max_octets) = plafonds[k];
+            garde[i] = n < max_n && octets + l.len() + 1 <= max_octets;
+            if garde[i] {
+                pris[k] = (n + 1, octets + l.len() + 1);
+            } else {
+                // Older lines of the same kind go too: what stays is always the most recent run.
+                pris[k] = (max_n, max_octets);
+            }
         }
     }
     let mut sortie = Vec::with_capacity(total.min(MAX_OCTETS));
-    for l in &valides[premier..] {
+    for (l, _) in valides.iter().zip(&garde).filter(|(_, g)| **g) {
         sortie.extend_from_slice(l);
         sortie.push(b'\n');
     }
@@ -339,7 +449,6 @@ pub(crate) fn ajouter(d: &Path, ligne: &str, maintenant: u64) -> std::io::Result
 mod service {
     use super::*;
     use crate::informatech_rotation::{commande_ok, creer_dossier_ferme, fiable, niveau, poser_dacl, systeme32};
-    use hbb_common::rand::{rngs::OsRng, RngCore};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -347,8 +456,10 @@ mod service {
     use std::time::{Duration, Instant};
 
     enum Message {
-        Debut { conn_id: i32, t: u64, genre: &'static str, pair: String, nom: String, ip: String, session_ouverte: bool },
+        Debut { conn_id: i32, id: String, t: u64, genre: &'static str, pair: String, nom: String, ip: String, session_ouverte: bool, mode: Mode },
         Fin { conn_id: i32, t: u64 },
+        Demande { ligne: String },
+        Essai,
     }
 
     /// The session's side only does `try_send` on this bounded queue: full or absent, the message is dropped.
@@ -356,6 +467,8 @@ mod service {
     const ATTENTE: usize = 256;
     /// After a failure the folder is looked at again at most this often, and only when a connection needs it.
     const NOUVEL_ESSAI: Duration = Duration::from_secs(600);
+    /// I4: one `essais` line an hour at most.
+    const ESSAIS_TOUS_LES: Duration = Duration::from_secs(3600);
 
     /// None when Windows does not give its system directory: nothing is logged then (and the state says so).
     fn dossier() -> Option<PathBuf> {
@@ -463,18 +576,42 @@ mod service {
             }
             true
         };
-        while let Ok(message) = rx.recv() {
-            let evenement = match message {
-                Message::Debut { conn_id, t, genre, pair, nom, ip, session_ouverte } => {
-                    let mut octets = [0u8; 8];
-                    OsRng.fill_bytes(&mut octets);
-                    let id = hex::encode(octets);
-                    let ligne = ligne_debut(&id, t, genre, &pair, &nom, &ip, session_ouverte);
-                    Evenement::Debut { conn_id, id, ligne }
-                }
-                Message::Fin { conn_id, t } => Evenement::Fin { conn_id, t },
+        // I4: refused logins are counted here and written as one line an hour at most. A count not written when the
+        // service stops is lost: it is noise, never a connection.
+        let mut essais: u64 = 0;
+        let mut dernier_essais: Option<Instant> = None;
+        loop {
+            let delai = match (essais, dernier_essais) {
+                (0, _) => Duration::from_secs(24 * 3600),
+                (_, Some(d)) => ESSAIS_TOUS_LES.saturating_sub(d.elapsed()),
+                (_, None) => Duration::ZERO,
             };
-            traiter(&mut ouvertes, evenement, &mut ecrire);
+            let message = match rx.recv_timeout(delai) {
+                Ok(m) => Some(m),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match message {
+                Some(Message::Debut { conn_id, id, t, genre, pair, nom, ip, session_ouverte, mode }) => {
+                    // The id comes from the session (`nouvel_id`); one that is not ours is drawn again.
+                    let id = if id_valide(&id) { id } else { nouvel_id() };
+                    let ligne = ligne_debut(&id, t, genre, &pair, &nom, &ip, session_ouverte, mode);
+                    traiter(&mut ouvertes, Evenement::Debut { conn_id, id, ligne }, &mut ecrire);
+                }
+                Some(Message::Fin { conn_id, t }) => traiter(&mut ouvertes, Evenement::Fin { conn_id, t }, &mut ecrire),
+                Some(Message::Demande { ligne }) => {
+                    ecrire(&ligne);
+                }
+                Some(Message::Essai) => essais = essais.saturating_add(1),
+                None => {}
+            }
+            if essais > 0 && dernier_essais.map_or(true, |d| d.elapsed() >= ESSAIS_TOUS_LES) {
+                if ecrire(&ligne_essais(maintenant(), essais)) {
+                    essais = 0;
+                }
+                // Written or not, the next try waits an hour: a log that is off is not hammered.
+                dernier_essais = Some(Instant::now());
+            }
         }
     }
 
@@ -486,14 +623,17 @@ mod service {
         }
     }
 
-    /// An authorized connection has just opened. Never blocks.
-    pub fn debut(conn_id: i32, conn_type: &str, pair: &str, nom: &str, ip: &str) {
+    /// An authorized connection has just opened. Never blocks. `id`: the one drawn by the session (`nouvel_id`),
+    /// the same as its `demande` line if a window was shown. `mode`: what the last check before `authorized` counted.
+    pub fn debut(conn_id: i32, id: &str, mode: Mode, conn_type: &str, pair: &str, nom: &str, ip: &str) {
         if let Some(tx) = FILE.get() {
             // Argos P4-2: whether a Windows session is open is read here, at the authorization, not later in the
             // writer.
             let session_ouverte = !crate::platform::is_prelogin();
             let _ = tx.try_send(Message::Debut {
                 conn_id,
+                id: id.to_owned(),
+                mode,
                 t: maintenant(),
                 genre: genre(conn_type),
                 pair: nettoyer(pair),
@@ -510,10 +650,28 @@ mod service {
             let _ = tx.try_send(Message::Fin { conn_id, t: maintenant() });
         }
     }
+
+    /// A request window has closed (I4). `montree`: when it was SHOWN, seconds since 1970 UTC. Never blocks.
+    pub fn demande(id: &str, montree: u64, reponse: Reponse, verifiee: bool) {
+        if let Some(tx) = FILE.get() {
+            let _ = tx.try_send(Message::Demande { ligne: ligne_demande(id, montree, reponse, verifiee) });
+        }
+    }
+
+    /// A login refused without a window (I4). Never blocks.
+    pub fn essai() {
+        if let Some(tx) = FILE.get() {
+            let _ = tx.try_send(Message::Essai);
+        }
+    }
+
+    pub fn maintenant_s() -> u64 {
+        maintenant()
+    }
 }
 
 #[cfg(windows)]
-pub use service::{debut, demarrer, fin};
+pub use service::{debut, demande, demarrer, essai, fin, maintenant_s};
 
 #[cfg(test)]
 mod tests {
@@ -530,14 +688,14 @@ mod tests {
 
     #[test]
     fn lines_have_the_agreed_shape() {
-        let l = ligne_debut(ID, 1_763_340_000, genre("remote"), "123 456 789", "PC-ATELIER", "203.0.113.7", false);
+        let l = ligne_debut(ID, 1_763_340_000, genre("remote"), "123 456 789", "PC-ATELIER", "203.0.113.7", false, Mode::Clic);
         let v: serde_json::Value = serde_json::from_str(&l).unwrap();
         let attendu = serde_json::json!({"v": 1, "evt": "debut", "id": ID, "t": 1_763_340_000u64, "type": "controle",
-            "pair": "123 456 789", "nom": "PC-ATELIER", "ip": "203.0.113.7", "sessionOuverte": false});
+            "pair": "123 456 789", "nom": "PC-ATELIER", "ip": "203.0.113.7", "sessionOuverte": false, "mode": "clic"});
         assert_eq!(v, attendu);
         assert!(!l.contains('\n'));
         // No address known: null, not an empty string.
-        let sans_ip: serde_json::Value = serde_json::from_str(&ligne_debut(ID, 1, "controle", "p", "n", "", true)).unwrap();
+        let sans_ip: serde_json::Value = serde_json::from_str(&ligne_debut(ID, 1, "controle", "p", "n", "", true, Mode::Clic)).unwrap();
         assert!(sans_ip["ip"].is_null());
         assert_eq!(sans_ip["sessionOuverte"], true);
         let fin: serde_json::Value = serde_json::from_str(&ligne_fin(ID, 2)).unwrap();
@@ -567,7 +725,7 @@ mod tests {
     #[test]
     fn peer_text_is_bounded_and_cannot_break_a_line() {
         let nom = format!("a\nb\r\u{0}\u{1b}[31m{}", "é".repeat(200));
-        let l = ligne_debut(ID, 1, "controle", "p\n{\"v\":1}", &nom, "1.2.3.4\n", true);
+        let l = ligne_debut(ID, 1, "controle", "p\n{\"v\":1}", &nom, "1.2.3.4\n", true, Mode::Clic);
         assert!(!l.contains('\n') && !l.contains('\r'));
         let v: serde_json::Value = serde_json::from_str(&l).unwrap();
         assert_eq!(v["nom"].as_str().unwrap().chars().count(), 64);
@@ -575,7 +733,7 @@ mod tests {
         assert_eq!(v["pair"], "p{\"v\":1}");
         assert_eq!(v["ip"], "1.2.3.4");
         // The longest line the module can write still passes its own check.
-        let long = ligne_debut(ID, u64::MAX, "controle", &"\"".repeat(64), &"\\".repeat(64), &"\"".repeat(64), true);
+        let long = ligne_debut(ID, u64::MAX, "controle", &"\"".repeat(64), &"\\".repeat(64), &"\"".repeat(64), true, Mode::Clic);
         assert!(long.len() <= MAX_LIGNE && ligne_valide(long.as_bytes()));
     }
 
@@ -593,11 +751,70 @@ mod tests {
         let trop_longue = format!("{{\"v\":1,\"evt\":\"fin\",\"id\":\"{ID}\",\"t\":1,\"x\":\"{}\"}}", "a".repeat(MAX_LIGNE));
         assert!(!ligne_valide(trop_longue.as_bytes()));
         // A torn last line, a stranger's text and invalid UTF-8 go; the valid lines stay byte for byte, in order.
-        let mut contenu = format!("{bonne}\nintrus\n{}\n", ligne_debut(ID, 6, "controle", "p", "n", "", true)).into_bytes();
+        let mut contenu = format!("{bonne}\nintrus\n{}\n", ligne_debut(ID, 6, "controle", "p", "n", "", true, Mode::Clic)).into_bytes();
         contenu.extend_from_slice(b"\xff\xfe\n{\"v\":1,\"evt\":\"fin\",\"id\":\"0123");
         let garde = garder(&contenu, 0);
-        assert_eq!(garde, format!("{bonne}\n{}\n", ligne_debut(ID, 6, "controle", "p", "n", "", true)).into_bytes());
+        assert_eq!(garde, format!("{bonne}\n{}\n", ligne_debut(ID, 6, "controle", "p", "n", "", true, Mode::Clic)).into_bytes());
         assert!(garder(b"", 0).is_empty());
+    }
+
+    /// C1 (I4): `mode` on `debut`, `demande` and `essais` lines, all accepted back when the log is re-created.
+    #[test]
+    fn c1_lines_have_the_agreed_shape() {
+        let permanent: serde_json::Value = serde_json::from_str(&ligne_debut(ID, 5, "controle", "p", "n", "", true, Mode::Permanent)).unwrap();
+        assert_eq!(permanent["mode"], "permanent");
+        let demande = ligne_demande(ID, 7, Reponse::SansReponse, false);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&demande).unwrap(),
+            serde_json::json!({"v": 1, "evt": "demande", "id": ID, "t": 7, "reponse": "sans_reponse", "verifiee": false})
+        );
+        assert_eq!((Reponse::Acceptee.mot(), Reponse::Refusee.mot()), ("acceptee", "refusee"));
+        let essais = ligne_essais(9, 12);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&essais).unwrap(), serde_json::json!({"v": 1, "evt": "essais", "t": 9, "n": 12}));
+        for l in [&demande, &essais] {
+            assert!(ligne_valide(l.as_bytes()) && !l.contains('\n'), "{l}");
+        }
+        // Not ours: a demande without its id, essais without a count, a kind nobody writes.
+        for l in [
+            r#"{"v":1,"evt":"demande","t":7,"reponse":"refusee","verifiee":true}"#,
+            r#"{"v":1,"evt":"essais","t":9}"#,
+            r#"{"v":1,"evt":"autre","id":"0123456789abcdef","t":9}"#,
+        ] {
+            assert!(!ligne_valide(l.as_bytes()), "{l}");
+        }
+        // The longest line the module can write still passes its own check, mode included.
+        let long = ligne_debut(ID, u64::MAX, "controle", &"\"".repeat(64), &"\\".repeat(64), &"\"".repeat(64), true, Mode::Permanent);
+        assert!(long.len() <= MAX_LIGNE && ligne_valide(long.as_bytes()));
+        // Ids drawn by the session.
+        let (a, b) = (nouvel_id(), nouvel_id());
+        assert!(id_valide(&a) && id_valide(&b) && a != b);
+        assert!(!id_valide("0123") && !id_valide("0123456789abcdeg"));
+    }
+
+    /// C1 (I4): a flood of requests never pushes a connection out of the log.
+    #[test]
+    fn requests_never_push_connections_out() {
+        let debut = |i: usize| ligne_debut(&format!("{i:016x}"), i as u64, "controle", &"p".repeat(32), &"n".repeat(32), "203.0.113.7", true, Mode::Clic);
+        let demande = |i: usize| ligne_demande(&format!("{i:016x}"), i as u64, Reponse::Refusee, false);
+        // A few connections, then far more requests than the cap holds.
+        let mut contenu = String::new();
+        for i in 0..10 {
+            contenu += &(debut(i) + "\n");
+        }
+        let n = MAX_OCTETS / demande(0).len() + 100;
+        for i in 10..10 + n {
+            contenu += &(demande(i) + "\n");
+        }
+        contenu += &(ligne_essais(1, 50) + "\n");
+        assert!(contenu.len() > MAX_OCTETS);
+        let garde = String::from_utf8(garder(contenu.as_bytes(), 0)).unwrap();
+        let lignes: Vec<&str> = garde.lines().collect();
+        // Every connection is still there, first and in order; at most 200 of the others, the most recent ones.
+        assert_eq!(&lignes[..10], (0..10).map(debut).collect::<Vec<_>>().as_slice());
+        assert_eq!(lignes.len() - 10, AUTRES_GARDEES);
+        assert_eq!(*lignes.last().unwrap(), ligne_essais(1, 50));
+        assert_eq!(lignes[lignes.len() - 2], demande(10 + n - 1));
+        assert!(garde.len() <= MAX_OCTETS / 2 + MAX_OCTETS / 8);
     }
 
     /// Styx 17/11: the log keeps the remote side's address, so a line lives one year at most.
@@ -614,10 +831,10 @@ mod tests {
         assert!(!perimee(maintenant + 10 * AN, maintenant));
         assert!(!perimee(u64::MAX, maintenant) && !perimee(u64::MAX, u64::MAX));
         assert!(perimee(1, u64::MAX));
-        let vieille_debut = ligne_debut(ID, maintenant - AN - 1, "controle", "p", "n", "203.0.113.7", true);
+        let vieille_debut = ligne_debut(ID, maintenant - AN - 1, "controle", "p", "n", "203.0.113.7", true, Mode::Clic);
         let vieille_fin = ligne_fin(ID, maintenant - AN - 1);
         let limite = ligne_fin(ID, maintenant - AN);
-        let recente = ligne_debut("fedcba9876543210", maintenant - 60, "controle", "p", "n", "203.0.113.7", true);
+        let recente = ligne_debut("fedcba9876543210", maintenant - 60, "controle", "p", "n", "203.0.113.7", true, Mode::Clic);
         let future = ligne_fin("fedcba9876543210", maintenant + AN);
         let contenu = format!("{vieille_debut}\n{vieille_fin}\n{limite}\n{recente}\n{future}\n");
         // Old lines go, the others stay byte for byte and in order; the address goes with its line.
@@ -664,7 +881,7 @@ mod tests {
 
     #[test]
     fn above_the_cap_only_the_most_recent_lines_stay() {
-        let ligne = |i: usize| ligne_debut(&format!("{i:016x}"), i as u64, "controle", &"p".repeat(32), &"n".repeat(32), "203.0.113.7", true);
+        let ligne = |i: usize| ligne_debut(&format!("{i:016x}"), i as u64, "controle", &"p".repeat(32), &"n".repeat(32), "203.0.113.7", true, Mode::Clic);
         let n = MAX_OCTETS / ligne(0).len() + 50;
         let contenu: String = (0..n).map(|i| ligne(i) + "\n").collect();
         assert!(contenu.len() > MAX_OCTETS);
@@ -685,7 +902,7 @@ mod tests {
     fn a_fin_is_never_written_without_its_debut() {
         let mut ouvertes = std::collections::HashMap::new();
         let mut ecrites: Vec<String> = Vec::new();
-        let debut = |conn_id: i32, id: &str| Evenement::Debut { conn_id, id: id.to_owned(), ligne: ligne_debut(id, 1, "controle", "p", "n", "", true) };
+        let debut = |conn_id: i32, id: &str| Evenement::Debut { conn_id, id: id.to_owned(), ligne: ligne_debut(id, 1, "controle", "p", "n", "", true, Mode::Clic) };
         let a = "000000000000000a";
         let b = "000000000000000b";
         // The log is off when connection 1 opens: its « debut » is not written.
@@ -702,7 +919,7 @@ mod tests {
                 true
             });
         }
-        assert_eq!(ecrites, vec![ligne_debut(b, 1, "controle", "p", "n", "", true), ligne_fin(b, 5)]);
+        assert_eq!(ecrites, vec![ligne_debut(b, 1, "controle", "p", "n", "", true, Mode::Clic), ligne_fin(b, 5)]);
         assert!(ouvertes.is_empty());
         // A « fin » whose write fails is not retried: the connection is forgotten all the same.
         traiter(&mut ouvertes, debut(4, a), &mut |_| true);
@@ -763,7 +980,7 @@ mod tests {
         assert!(ajouter(&d, &ligne_fin(ID, 1), 0).is_err());
         assert!(!d.join(FICHIER).exists());
         recreer(&d, &[], 0).unwrap();
-        let ligne = |i: usize| ligne_debut(&format!("{i:016x}"), i as u64, "controle", &"p".repeat(32), &"n".repeat(32), "203.0.113.7", true);
+        let ligne = |i: usize| ligne_debut(&format!("{i:016x}"), i as u64, "controle", &"p".repeat(32), &"n".repeat(32), "203.0.113.7", true, Mode::Clic);
         let n = MAX_OCTETS / (ligne(0).len() + 1);
         let presque: String = (0..n).map(|i| ligne(i) + "\n").collect();
         std::fs::write(d.join(FICHIER), &presque).unwrap();
