@@ -1,0 +1,435 @@
+//! InformaTech C1 (lot 2): what the engine decides at a login and during a connection, from the server's answer to
+//! `POST /v1/acces/valide` (Arka notes/20261221-c1-lot0-v3.md, interface I1, rules R3, R5, R9, R10, R12, R18).
+//!
+//! Pure decisions only, compiled and tested on any host; the calls, files and windows live with their callers.
+//! - The answer: 410 = withdrawn or unknown token. 200 = `{ fini, couper, session, sansClic, aRenouveler }`. Anything
+//!   else (another status, 429, network error, over 5 s, over 8 KB, a body that does not parse) = no answer. No answer
+//!   means NOT verified and a click: it never lets anyone in without one (R3, R9, test 7).
+//! - R10: 410, `fini` or `couper` = refused at login and, during a connection, closed. A stopped agreement sets none of
+//!   them (the server's rule), so a stop never closes the connection in progress (test 12).
+//! - R9: in without a click only if `sansClic` is there, its `endsAt` parses, is ahead on the PC's clock and at most
+//!   366 days away, and no local stop waits. One « no » = the request window.
+//! - R3: verified = the server says a technician's session is open right now (`session.ouverte`); the window then shows
+//!   the server's name only, filtered and cut at 40 characters. Never the name the viewer declares.
+//! - R5: a refusal, X, Esc or no answer = 30 s of pause for the whole PC; the third within 10 minutes = 10 minutes.
+//!   Never more than 10 minutes from now, whatever the clock or the file says; a file that cannot be read = 30 s.
+//! - R12: no confirmation from the server for 30 minutes (since the last one, or since the connection started) = closed.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use crate::informatech_journal::nettoyer_au_plus;
+use serde_derive::{Deserialize, Serialize};
+
+/// R16: the call gives up after this, and that is no answer.
+pub(crate) const DELAI_VALIDE_S: u64 = 5;
+/// R16: an answer is read up to this size; a longer one is no answer.
+pub(crate) const MAX_REPONSE: usize = 8 * 1024;
+/// R3: the server's name and the declared name, on one line.
+pub(crate) const MAX_NOM: usize = 40;
+const JOUR_MS: i64 = 86_400_000;
+/// R9: an agreement ends at most this far ahead (the server's own CHECK, sans-clic.ts DUREE_MAX_MS).
+pub(crate) const SANS_CLIC_MAX_MS: i64 = 366 * JOUR_MS;
+/// R12.
+pub(crate) const SILENCE_MAX_S: u64 = 30 * 60;
+/// R5.
+pub(crate) const PAUSE_COURTE_S: u64 = 30;
+pub(crate) const PAUSE_LONGUE_S: u64 = 10 * 60;
+const FENETRE_REFUS_S: u64 = 10 * 60;
+const REFUS_AVANT_PAUSE_LONGUE: usize = 3;
+/// R5: the pause file is a few dozen bytes; anything bigger is not ours.
+pub(crate) const MAX_FICHIER_PAUSES: usize = 1024;
+
+/// The live agreement as the server sends it (sans-clic.ts `versSansClic`): ISO 8601 dates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SansClic {
+    pub id: String,
+    #[serde(rename = "agreedAt", default)]
+    pub agreed_at: Option<String>,
+    #[serde(rename = "endsAt", default)]
+    pub ends_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SessionBrute {
+    #[serde(default)]
+    ouverte: bool,
+    #[serde(default)]
+    technicien: Option<String>,
+}
+
+/// `fini` and `couper` are sent by every server since 0.7.13: a 200 without them is not an answer we know.
+#[derive(Deserialize)]
+struct Brute {
+    fini: bool,
+    couper: bool,
+    #[serde(default)]
+    session: Option<SessionBrute>,
+    #[serde(rename = "sansClic", default)]
+    sans_clic: Option<SansClic>,
+    #[serde(rename = "aRenouveler", default)]
+    a_renouveler: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Valide {
+    pub fini: bool,
+    pub couper: bool,
+    /// Some = a technician's session is open right now: verified, with the server's name (maybe empty once filtered).
+    pub technicien: Option<String>,
+    pub sans_clic: Option<SansClic>,
+    pub a_renouveler: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reponse {
+    /// 410: withdrawn or unknown token.
+    Retire,
+    Valide(Valide),
+    /// Anything else: no answer.
+    Silence,
+}
+
+/// `statut` None = the call failed or took over 5 s. `corps` is what was read, at most `MAX_REPONSE + 1` bytes.
+pub(crate) fn lire_reponse(statut: Option<u16>, corps: &[u8]) -> Reponse {
+    match statut {
+        Some(410) => Reponse::Retire,
+        Some(200) if corps.len() <= MAX_REPONSE => match serde_json::from_slice::<Brute>(corps) {
+            Ok(b) => Reponse::Valide(Valide {
+                fini: b.fini,
+                couper: b.couper,
+                technicien: b.session.filter(|s| s.ouverte).map(|s| nom_affiche(s.technicien.as_deref().unwrap_or(""))),
+                sans_clic: b.sans_clic,
+                a_renouveler: b.a_renouveler,
+            }),
+            Err(_) => Reponse::Silence,
+        },
+        _ => Reponse::Silence,
+    }
+}
+
+/// R3: one line, no control, direction or invisible character, spaces folded, 40 characters at most.
+pub(crate) fn nom_affiche(s: &str) -> String {
+    let propre = nettoyer_au_plus(s, usize::MAX);
+    let plie = propre.split_whitespace().collect::<Vec<_>>().join(" ");
+    plie.chars().take(MAX_NOM).collect()
+}
+
+/// R3: the identifier the viewer declares, digits only (spaces dropped), shown small in the not-verified window.
+pub(crate) fn identifiant_affiche(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).take(MAX_NOM).collect()
+}
+
+fn instant_ms(t: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(t).ok().map(|d| d.timestamp_millis())
+}
+
+/// R9. `maintenant_ms`: the PC's clock.
+pub(crate) fn permanent_accorde(sans_clic: Option<&SansClic>, arret_local: bool, maintenant_ms: i64) -> bool {
+    if arret_local {
+        return false;
+    }
+    let Some(fin) = sans_clic.and_then(|s| s.ends_at.as_deref()).and_then(instant_ms) else {
+        return false;
+    };
+    fin > maintenant_ms && fin - maintenant_ms <= SANS_CLIC_MAX_MS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refus {
+    Retire,
+    Fini,
+    Couper,
+}
+
+impl Refus {
+    /// The log's word; never the token nor the server's text.
+    pub(crate) fn mot(self) -> &'static str {
+        match self {
+            Refus::Retire => "retire",
+            Refus::Fini => "fini",
+            Refus::Couper => "couper",
+        }
+    }
+}
+
+fn refus(r: &Reponse) -> Option<Refus> {
+    match r {
+        Reponse::Retire => Some(Refus::Retire),
+        Reponse::Valide(v) if v.fini => Some(Refus::Fini),
+        Reponse::Valide(v) if v.couper => Some(Refus::Couper),
+        _ => None,
+    }
+}
+
+/// What a login with the right password gets, once its place is held (R4) and before any window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entree {
+    Refus(Refus),
+    /// In without a click: the standing agreement passed R9 for THIS login (I4 `mode: permanent`).
+    Permanent,
+    /// The request window; `technicien` Some = verified (calm window, the server's name).
+    Fenetre { technicien: Option<String> },
+}
+
+pub(crate) fn entree(r: &Reponse, arret_local: bool, maintenant_ms: i64) -> Entree {
+    if let Some(x) = refus(r) {
+        return Entree::Refus(x);
+    }
+    match r {
+        Reponse::Valide(v) if permanent_accorde(v.sans_clic.as_ref(), arret_local, maintenant_ms) => Entree::Permanent,
+        Reponse::Valide(v) => Entree::Fenetre { technicien: v.technicien.clone() },
+        _ => Entree::Fenetre { technicien: None },
+    }
+}
+
+/// R18: asked again on « Accepter ». No answer = the click stands.
+pub(crate) fn au_clic(r: &Reponse) -> Result<(), Refus> {
+    refus(r).map_or(Ok(()), Err)
+}
+
+/// What one answer does to an open connection (R10, R12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Suite {
+    Fermer(Refus),
+    /// The server answered: R12's clock starts again.
+    Confirmee,
+    Rien,
+}
+
+/// `meme_jeton`: the answer was asked with the token the engine holds now. A late answer about an older access never
+/// closes the present one, nor confirms it (R12).
+pub(crate) fn pendant(r: &Reponse, meme_jeton: bool) -> Suite {
+    if !meme_jeton {
+        return Suite::Rien;
+    }
+    match refus(r) {
+        Some(x) => Suite::Fermer(x),
+        None if matches!(r, Reponse::Valide(_)) => Suite::Confirmee,
+        None => Suite::Rien,
+    }
+}
+
+/// R12. Seconds of a monotonic clock. `derniere`: the last confirmation for this connection, None if none yet.
+pub(crate) fn silence_trop_long(derniere: Option<u64>, debut: u64, maintenant: u64) -> bool {
+    maintenant.saturating_sub(derniere.unwrap_or(debut).max(debut)) >= SILENCE_MAX_S
+}
+
+/// R5, for the whole PC, kept in a small file of the admin-only folder. Seconds since 1970 UTC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Pauses {
+    /// Refusals of the last 10 minutes, oldest first, at most three.
+    #[serde(default)]
+    refus: Vec<u64>,
+    #[serde(rename = "jusquA", default)]
+    jusqu_a: u64,
+}
+
+impl Pauses {
+    /// A file that cannot be read (missing included once the folder exists) or is not ours: the 30 s pause.
+    pub(crate) fn illisible(maintenant: u64) -> Self {
+        Pauses { refus: Vec::new(), jusqu_a: maintenant.saturating_add(PAUSE_COURTE_S) }
+    }
+
+    pub(crate) fn lire(octets: &[u8], maintenant: u64) -> Self {
+        if octets.len() > MAX_FICHIER_PAUSES {
+            return Self::illisible(maintenant);
+        }
+        match serde_json::from_slice::<Pauses>(octets) {
+            Ok(mut p) => {
+                p.ranger(maintenant);
+                p
+            }
+            Err(_) => Self::illisible(maintenant),
+        }
+    }
+
+    pub(crate) fn octets(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    /// Drops refusals older than 10 minutes, or dated ahead (clock moved back), keeps three at most.
+    fn ranger(&mut self, maintenant: u64) {
+        self.refus.retain(|&t| t <= maintenant && maintenant - t < FENETRE_REFUS_S);
+        let trop = self.refus.len().saturating_sub(REFUS_AVANT_PAUSE_LONGUE);
+        self.refus.drain(..trop);
+    }
+
+    /// Until when a login is refused without a window, if it is. Never more than 10 minutes from now.
+    pub(crate) fn en_pause(&self, maintenant: u64) -> Option<u64> {
+        let fin = self.jusqu_a.min(maintenant.saturating_add(PAUSE_LONGUE_S));
+        (fin > maintenant).then_some(fin)
+    }
+
+    /// A refusal, X, Esc, no answer. Not « busy » nor « pause » refusals, nor the wait after a drop: the caller
+    /// never counts those. Returns the end of the pause.
+    pub(crate) fn refus(&mut self, maintenant: u64) -> u64 {
+        self.ranger(maintenant);
+        self.refus.push(maintenant);
+        let duree = if self.refus.len() >= REFUS_AVANT_PAUSE_LONGUE { PAUSE_LONGUE_S } else { PAUSE_COURTE_S };
+        self.ranger(maintenant);
+        let deja = self.en_pause(maintenant).unwrap_or(0);
+        self.jusqu_a = deja.max(maintenant.saturating_add(duree));
+        self.jusqu_a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAINTENANT_MS: i64 = 1_766_400_000_000; // 22/12/2026, 10:40 UTC
+
+    fn iso(ms: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    fn accord(fin_ms: i64) -> SansClic {
+        SansClic { id: "a1".into(), agreed_at: Some(iso(MAINTENANT_MS - JOUR_MS)), ends_at: Some(iso(fin_ms)) }
+    }
+
+    fn valide(json: &str) -> Reponse {
+        lire_reponse(Some(200), json.as_bytes())
+    }
+
+    #[test]
+    fn the_server_answer_is_read_closed_when_in_doubt() {
+        assert_eq!(lire_reponse(Some(410), b"{\"retire\":true}"), Reponse::Retire);
+        assert_eq!(lire_reponse(Some(410), b""), Reponse::Retire);
+        for statut in [None, Some(429), Some(500), Some(204), Some(301), Some(404), Some(401)] {
+            assert_eq!(lire_reponse(statut, b"{\"fini\":false,\"couper\":false}"), Reponse::Silence, "{statut:?}");
+        }
+        // Not ours, or cut: no answer.
+        for corps in ["", "null", "[]", "{\"fini\":false}", "{\"couper\":false}", "{\"fini\":\"non\",\"couper\":false}", "{\"fini\":false,\"couper\":false"] {
+            assert_eq!(valide(corps), Reponse::Silence, "{corps}");
+        }
+        let gros = format!("{{\"fini\":false,\"couper\":false,\"x\":\"{}\"}}", "a".repeat(MAX_REPONSE));
+        assert_eq!(valide(&gros), Reponse::Silence, "over 8 KB");
+        // An older server (fields of C1 absent): an answer, not verified, no agreement.
+        let Reponse::Valide(v) = valide("{\"fini\":false,\"couper\":false}") else { panic!() };
+        assert_eq!((v.technicien, v.sans_clic, v.a_renouveler), (None, None, false));
+    }
+
+    #[test]
+    fn verified_only_when_the_server_says_a_session_is_open() {
+        let Reponse::Valide(v) = valide(r#"{"fini":false,"couper":false,"session":{"ouverte":true,"technicien":"Adrien  (InformaTech)"}}"#) else { panic!() };
+        assert_eq!(v.technicien.as_deref(), Some("Adrien (InformaTech)"));
+        for corps in [
+            r#"{"fini":false,"couper":false,"session":null}"#,
+            r#"{"fini":false,"couper":false,"session":{"ouverte":false,"technicien":"Adrien"}}"#,
+            r#"{"fini":false,"couper":false,"session":{"technicien":"Adrien"}}"#,
+        ] {
+            let Reponse::Valide(v) = valide(corps) else { panic!("{corps}") };
+            assert_eq!(v.technicien, None, "{corps}");
+        }
+    }
+
+    #[test]
+    fn names_are_one_short_line_without_hidden_characters() {
+        assert_eq!(nom_affiche("Adri\u{202E}en\n\tB\u{200B}"), "Adrien B");
+        assert_eq!(nom_affiche(&"x".repeat(100)).chars().count(), MAX_NOM);
+        assert_eq!(nom_affiche("  \u{2028}  "), "");
+        assert_eq!(identifiant_affiche("123 456\u{202E}789abc"), "123456789");
+    }
+
+    #[test]
+    fn r9_a_live_agreement_lets_in_without_a_click() {
+        let a = accord(MAINTENANT_MS + 30 * JOUR_MS);
+        assert!(permanent_accorde(Some(&a), false, MAINTENANT_MS));
+        assert!(permanent_accorde(Some(&accord(MAINTENANT_MS + SANS_CLIC_MAX_MS)), false, MAINTENANT_MS), "366 days exactly");
+        // Every « no » is a click (test 10).
+        assert!(!permanent_accorde(None, false, MAINTENANT_MS), "no agreement");
+        assert!(!permanent_accorde(Some(&a), true, MAINTENANT_MS), "local stop waiting");
+        assert!(!permanent_accorde(Some(&accord(MAINTENANT_MS)), false, MAINTENANT_MS), "ends now");
+        assert!(!permanent_accorde(Some(&accord(MAINTENANT_MS - 1)), false, MAINTENANT_MS), "past");
+        assert!(!permanent_accorde(Some(&accord(MAINTENANT_MS + SANS_CLIC_MAX_MS + 1)), false, MAINTENANT_MS), "over 366 days");
+        let sans_fin = SansClic { ends_at: None, ..a.clone() };
+        assert!(!permanent_accorde(Some(&sans_fin), false, MAINTENANT_MS), "endsAt absent");
+        let illisible = SansClic { ends_at: Some("demain".into()), ..a.clone() };
+        assert!(!permanent_accorde(Some(&illisible), false, MAINTENANT_MS), "endsAt unreadable");
+        // Clock moved: ahead past the end, or back so far that the end looks over 366 days away.
+        assert!(!permanent_accorde(Some(&a), false, MAINTENANT_MS + 31 * JOUR_MS), "clock ahead");
+        assert!(!permanent_accorde(Some(&a), false, MAINTENANT_MS - 340 * JOUR_MS), "clock back");
+    }
+
+    #[test]
+    fn the_login_decision() {
+        let vivant = format!(r#"{{"fini":false,"couper":false,"sansClic":{{"id":"a1","agreedAt":"{}","endsAt":"{}"}}}}"#, iso(MAINTENANT_MS - JOUR_MS), iso(MAINTENANT_MS + JOUR_MS));
+        assert_eq!(entree(&valide(&vivant), false, MAINTENANT_MS), Entree::Permanent);
+        assert_eq!(entree(&valide(&vivant), true, MAINTENANT_MS), Entree::Fenetre { technicien: None });
+        assert_eq!(entree(&Reponse::Retire, false, MAINTENANT_MS), Entree::Refus(Refus::Retire));
+        assert_eq!(entree(&Reponse::Silence, false, MAINTENANT_MS), Entree::Fenetre { technicien: None }, "server away: not verified, a click");
+        // R10 wins over an agreement and over a session.
+        let fini = vivant.replacen("\"fini\":false", "\"fini\":true", 1);
+        assert_eq!(entree(&valide(&fini), false, MAINTENANT_MS), Entree::Refus(Refus::Fini));
+        let couper = r#"{"fini":false,"couper":true,"session":{"ouverte":true,"technicien":"Adrien"}}"#;
+        assert_eq!(entree(&valide(couper), false, MAINTENANT_MS), Entree::Refus(Refus::Couper));
+        let calme = r#"{"fini":false,"couper":false,"session":{"ouverte":true,"technicien":"Adrien"}}"#;
+        assert_eq!(entree(&valide(calme), false, MAINTENANT_MS), Entree::Fenetre { technicien: Some("Adrien".into()) });
+    }
+
+    #[test]
+    fn r18_the_click_stands_unless_the_access_ended() {
+        assert_eq!(au_clic(&Reponse::Silence), Ok(()));
+        assert_eq!(au_clic(&valide(r#"{"fini":false,"couper":false}"#)), Ok(()));
+        assert_eq!(au_clic(&Reponse::Retire), Err(Refus::Retire), "withdrawn between the window and the click (test 32)");
+        assert_eq!(au_clic(&valide(r#"{"fini":true,"couper":false}"#)), Err(Refus::Fini));
+        assert_eq!(au_clic(&valide(r#"{"fini":false,"couper":true}"#)), Err(Refus::Couper));
+    }
+
+    #[test]
+    fn r10_r12_during_a_connection() {
+        assert_eq!(pendant(&Reponse::Retire, true), Suite::Fermer(Refus::Retire));
+        assert_eq!(pendant(&Reponse::Retire, false), Suite::Rien, "a late 410 about the previous token");
+        assert_eq!(pendant(&valide(r#"{"fini":false,"couper":false}"#), true), Suite::Confirmee);
+        assert_eq!(pendant(&valide(r#"{"fini":false,"couper":false}"#), false), Suite::Rien);
+        assert_eq!(pendant(&Reponse::Silence, true), Suite::Rien);
+        // A stopped agreement sets neither: the connection goes on (test 12).
+        assert_eq!(pendant(&valide(r#"{"fini":false,"couper":false,"sansClic":null}"#), true), Suite::Confirmee);
+        assert!(!silence_trop_long(None, 100, 100 + SILENCE_MAX_S - 1));
+        assert!(silence_trop_long(None, 100, 100 + SILENCE_MAX_S), "never confirmed: counted from the start");
+        assert!(!silence_trop_long(Some(1000), 100, 1000 + SILENCE_MAX_S - 1));
+        assert!(silence_trop_long(Some(1000), 100, 1000 + SILENCE_MAX_S));
+        assert!(!silence_trop_long(Some(10), 100, 100 + SILENCE_MAX_S - 1), "a confirmation before the start counts from the start");
+    }
+
+    #[test]
+    fn r5_pauses() {
+        let t = 1_766_400_000u64;
+        let mut p = Pauses::default();
+        assert_eq!(p.en_pause(t), None);
+        assert_eq!(p.refus(t), t + PAUSE_COURTE_S);
+        assert_eq!(p.en_pause(t + 29), Some(t + PAUSE_COURTE_S));
+        assert_eq!(p.en_pause(t + 30), None);
+        assert_eq!(p.refus(t + 60), t + 60 + PAUSE_COURTE_S);
+        assert_eq!(p.refus(t + 120), t + 120 + PAUSE_LONGUE_S, "third within 10 minutes");
+        // Later: the old ones age out.
+        let mut q = p.clone();
+        assert_eq!(q.refus(t + 120 + PAUSE_LONGUE_S), t + 120 + PAUSE_LONGUE_S + PAUSE_COURTE_S, "the refusals at t and t+60 are over 10 minutes old");
+        // Three spread over more than 10 minutes: short pauses only.
+        let mut r = Pauses::default();
+        for i in 0..5u64 {
+            assert_eq!(r.refus(t + i * 400), t + i * 400 + PAUSE_COURTE_S, "refusal {i}");
+        }
+    }
+
+    #[test]
+    fn r5_the_file_never_holds_more_than_ten_minutes() {
+        let t = 1_766_400_000u64;
+        let lointain = format!(r#"{{"refus":[],"jusquA":{}}}"#, t + 30 * 24 * 3600);
+        assert_eq!(Pauses::lire(lointain.as_bytes(), t).en_pause(t), Some(t + PAUSE_LONGUE_S), "clock or file far ahead");
+        let trop_long = format!("{{\"refus\":[{}0]}}", "1,".repeat(600));
+        for illisible in ["", "pas du json", "{\"jusquA\":\"x\"}", trop_long.as_str()] {
+            assert_eq!(Pauses::lire(illisible.as_bytes(), t).en_pause(t), Some(t + PAUSE_COURTE_S), "{}", &illisible[..illisible.len().min(20)]);
+        }
+        // Clock moved back: refusals dated ahead are dropped, they never stretch a pause.
+        let futur = format!(r#"{{"refus":[{},{}],"jusquA":0}}"#, t + 500, t + 501);
+        let mut p = Pauses::lire(futur.as_bytes(), t);
+        assert_eq!(p.refus(t), t + PAUSE_COURTE_S);
+        // A round trip keeps it.
+        let mut q = Pauses::default();
+        q.refus(t);
+        q.refus(t + 1);
+        assert_eq!(Pauses::lire(&q.octets(), t + 2), q);
+        assert!(q.octets().len() < MAX_FICHIER_PAUSES);
+    }
+}

@@ -124,7 +124,12 @@ pub(crate) fn genre(conn_type: &str) -> &'static str {
 /// formatting character (Scylla 17/11: a right-to-left override can make a reader show « gpj.exe » as « exe.jpg »),
 /// 64 characters at most.
 pub(crate) fn nettoyer(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() && !format_invisible(*c)).take(MAX_TEXTE).collect()
+    nettoyer_au_plus(s, MAX_TEXTE)
+}
+
+/// The same filter, with its own length (C1: the server's technician name and the declared name, 40 characters).
+pub(crate) fn nettoyer_au_plus(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control() && !format_invisible(*c)).take(max).collect()
 }
 
 /// Every Unicode format character (general category Cf, Scylla 18/11: bidirectional controls, zero-width characters,
