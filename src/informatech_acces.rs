@@ -432,4 +432,189 @@ mod tests {
         assert_eq!(Pauses::lire(&q.octets(), t + 2), q);
         assert!(q.octets().len() < MAX_FICHIER_PAUSES);
     }
+
+    #[test]
+    fn r4_one_place_given_back_on_every_way_out() {
+        let a = Place::prendre(1001).expect("free");
+        assert!(Place::prendre(1002).is_none(), "a second login while the first holds it");
+        drop(a);
+        let b = Place::prendre(1002).expect("given back");
+        assert_eq!(b.conn_id(), 1002);
+        // A guard of another connection never frees the place it does not hold.
+        drop(Place(1001));
+        assert!(Place::prendre(1003).is_none());
+        drop(b);
+        assert!(Place::prendre(1003).is_some());
+    }
+}
+
+/// R4: one at a time for the whole `--server` process. The place is taken right after the right password, BEFORE
+/// the server call, and given back on every way out by dropping the guard (Argos C): two logins in those 5 s cannot
+/// both pass. An open connection keeps its guard for its whole life.
+static PLACE: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+
+#[derive(Debug)]
+pub(crate) struct Place(i32);
+
+impl Place {
+    /// None when another connection or request holds it.
+    pub(crate) fn prendre(conn_id: i32) -> Option<Place> {
+        let mut p = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+        match *p {
+            Some(autre) if autre != conn_id => None,
+            _ => {
+                *p = Some(conn_id);
+                Some(Place(conn_id))
+            }
+        }
+    }
+
+    pub(crate) fn conn_id(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut p = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+        if *p == Some(self.0) {
+            *p = None;
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod service {
+    use super::*;
+    use std::time::Duration;
+
+    const FICHIER_PAUSES: &str = "informatech-pauses.json";
+    const TEMPORAIRE_PAUSES: &str = "informatech-pauses.tmp";
+    /// I2: the last `sansClic` and a waiting local stop (I3), in the same admin-only folder.
+    const FICHIER_SANS_CLIC: &str = "informatech-sans-clic.json";
+
+    pub(crate) fn maintenant_s() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    pub(crate) fn maintenant_ms() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    }
+
+    /// Fixed event names only: never the token, the address or a peer's text.
+    pub(crate) fn journal(evenement: &'static str) {
+        hbb_common::log::warn!("informatech acces: {evenement}");
+    }
+
+    /// I1, R16: the rotation's client rules (https only, certificates checked against Windows' store, no redirect,
+    /// never the insecure fallback), 5 s for the whole call, the answer read up to 8 KB. Always `visible: true`.
+    pub(crate) async fn demander(url: &str, jeton: &str) -> Reponse {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(DELAI_VALIDE_S))
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .build()
+        else {
+            return Reponse::Silence;
+        };
+        let corps = serde_json::json!({ "jeton": jeton, "visible": true });
+        let Ok(mut r) = client.post(format!("{url}/v1/acces/valide")).json(&corps).send().await else {
+            return Reponse::Silence;
+        };
+        let statut = r.status().as_u16();
+        let mut lu: Vec<u8> = Vec::new();
+        loop {
+            match r.chunk().await {
+                Ok(Some(morceau)) => {
+                    lu.extend_from_slice(&morceau);
+                    if lu.len() > MAX_REPONSE {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) if statut == 410 => break,
+                Err(_) => return Reponse::Silence,
+            }
+        }
+        lire_reponse(Some(statut), &lu)
+    }
+
+    /// I1 with the token on this PC: none, or not trusted = refused, no window.
+    pub(crate) async fn demander_pour_ce_pc() -> Option<(String, Reponse)> {
+        let (url, jeton) = crate::informatech_rotation::acces()?;
+        let r = demander(&url, &jeton).await;
+        Some((jeton, r))
+    }
+
+    /// R5: the pauses of the whole PC. No file yet = no pause; a folder or file that is not trusted, or a file that
+    /// does not read = the 30 s pause.
+    pub(crate) fn pauses() -> Pauses {
+        use crate::informatech_journal::Niveau;
+        let t = maintenant_s();
+        let Some(d) = crate::informatech_rotation::dossier_fiable() else {
+            return Pauses::illisible(t);
+        };
+        let p = d.join(FICHIER_PAUSES);
+        match crate::informatech_rotation::niveau(&p) {
+            Niveau::Absent => Pauses::default(),
+            Niveau::Fiable => match std::fs::read(&p) {
+                Ok(o) => Pauses::lire(&o, t),
+                Err(_) => Pauses::illisible(t),
+            },
+            Niveau::Douteux => Pauses::illisible(t),
+        }
+    }
+
+    /// R5: written to a brand-new temporary file of the trusted folder, then renamed over the old one. Nothing else is
+    /// touched; the only file ever removed is this module's own temporary file. A failure is logged, never retried.
+    pub(crate) fn ecrire_pauses(p: &Pauses) {
+        use crate::informatech_journal::Niveau;
+        let ecrit = (|| -> Option<()> {
+            let d = crate::informatech_rotation::dossier_fiable()?;
+            let tmp = d.join(TEMPORAIRE_PAUSES);
+            match std::fs::symlink_metadata(&tmp) {
+                Ok(m) if m.is_file() => std::fs::remove_file(&tmp).ok()?,
+                Ok(_) => return None,
+                Err(_) => {}
+            }
+            let cible = d.join(FICHIER_PAUSES);
+            if crate::informatech_rotation::niveau(&cible) == Niveau::Douteux {
+                return None;
+            }
+            crate::informatech_rotation::ecrire_neuf(&tmp, &p.octets()).ok()?;
+            std::fs::rename(&tmp, &cible).ok()
+        })();
+        if ecrit.is_none() {
+            journal("the pauses could not be written");
+        }
+    }
+
+    /// I3, R9: whether a stop of the standing agreement waits on this PC. The local file only ever lowers: no stop
+    /// is believed only when the file is absent, or reads as ours with no `arret`. Anything else (not trusted,
+    /// unreadable, a stop) = a stop waits = a click.
+    pub(crate) fn arret_local_en_attente() -> bool {
+        use crate::informatech_journal::Niveau;
+        let Some(d) = crate::informatech_rotation::dossier_fiable() else {
+            return true;
+        };
+        let p = d.join(FICHIER_SANS_CLIC);
+        match crate::informatech_rotation::niveau(&p) {
+            Niveau::Absent => false,
+            Niveau::Fiable => match std::fs::read(&p) {
+                Ok(o) if o.len() <= MAX_FICHIER_PAUSES * 4 => {
+                    !matches!(serde_json::from_slice::<serde_json::Value>(&o), Ok(serde_json::Value::Object(m)) if m.get("arret").map_or(true, |a| a.is_null()))
+                }
+                _ => true,
+            },
+            Niveau::Douteux => true,
+        }
+    }
+
+    /// R5: one more refusal (X, Esc, no answer, « Refuser »). Returns the end of the pause.
+    pub(crate) fn compter_refus() -> u64 {
+        let mut p = pauses();
+        let fin = p.refus(maintenant_s());
+        ecrire_pauses(&p);
+        fin
+    }
 }

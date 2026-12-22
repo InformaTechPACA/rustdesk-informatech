@@ -433,6 +433,21 @@ fn regarder() -> (Option<(Niveau, Niveau, Niveau)>, Option<Etat>) {
     (Some(niveaux), etat)
 }
 
+/// C1 (I1): the server's address and the access token, for `/v1/acces/valide`. None when the state is missing, not
+/// trusted or unreadable: a login is then refused with no window (I1, Scylla 08/12), a permanent access too.
+#[cfg(windows)]
+pub(crate) fn acces() -> Option<(String, String)> {
+    regarder().1.filter(|e| !e.url.is_empty() && !e.jeton.is_empty()).map(|e| (e.url, e.jeton))
+}
+
+/// C1: this service's admin-only folder (`OPMD`), only when it and its parent pass the trust check. Never created here.
+#[cfg(windows)]
+pub(crate) fn dossier_fiable() -> Option<PathBuf> {
+    let d = dossier()?;
+    let parent = d.parent()?;
+    (niveau(parent) == Niveau::Fiable && niveau(&d) == Niveau::Fiable).then_some(d)
+}
+
 /// Writes the state for the client's Hub; true when the key now says it. Same rights as the connection log's key
 /// (informatech_journal.rs): created by this SYSTEM service under HKLM\SOFTWARE, inherited rights, so a standard user
 /// reads it and cannot forge « actif ». Not configured: the key is removed.

@@ -35,7 +35,7 @@ use hbb_common::{
     },
     futures::{SinkExt, StreamExt},
     get_time, get_version_number,
-    password_security::{self as password, ApproveMode},
+    password_security::{self as password},
     sha2::{Digest, Sha256},
     sleep, timeout,
     tokio::{
@@ -353,6 +353,41 @@ impl TerminalUserToken {
         }
     }
 }
+/// InformaTech C1 (R7, R14, I4): a request window shown for one connection.
+#[derive(Debug)]
+struct InformatechFenetre {
+    /// The log id its `demande` line and, if accepted, its `debut` line carry.
+    id: String,
+    /// When it was SHOWN, seconds since 1970 UTC (the `t` of its `demande` line).
+    montree_s: u64,
+    /// For R7's 60 s.
+    depuis: Instant,
+    verifiee: bool,
+}
+
+/// InformaTech C1 (R7): how long a request window waits for the client.
+const INFORMATECH_FENETRE_MAX: Duration = Duration::from_secs(60);
+
+/// InformaTech C1 (R2): what the viewer is told after the right password. TO CHECK WITH STYX before the build.
+const INFORMATECH_DEJA_CONNECTE: &str = "Ce poste est déjà en connexion.";
+const INFORMATECH_EN_PAUSE: &str = "Demandes en pause sur ce poste. Réessayez dans";
+const INFORMATECH_PREPARATION: &str =
+    "Le poste finit de préparer l'accès : réessayez dans un instant. Si ce message revient, vérifiez que l'accès est toujours ouvert sur le poste.";
+const INFORMATECH_TERMINE: &str = "L'accès à ce poste est terminé.";
+const INFORMATECH_SANS_JETON: &str = "L'accès n'est pas ouvert sur ce poste.";
+const INFORMATECH_PERSONNE: &str = "Personne n'est connecté à Windows sur ce poste : la demande ne peut pas être montrée.";
+const INFORMATECH_VERROUILLE: &str = "PC verrouillé.";
+const INFORMATECH_REFUSEE: &str = "Le client a refusé la connexion.";
+const INFORMATECH_SANS_REPONSE: &str = "Le client n'a pas répondu.";
+
+/// InformaTech C1 (R7): fires once the open request window has waited 60 s; never without one.
+async fn informatech_fenetre_echue(depuis: Option<Instant>) {
+    match depuis {
+        Some(t) => time::sleep_until(t + INFORMATECH_FENETRE_MAX).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 pub struct Connection {
     inner: ConnInner,
     display_idx: usize,
@@ -426,6 +461,14 @@ pub struct Connection {
     /// InformaTech C1 (R17): what the last check before `authorized` counts for THIS connection: its log id and how
     /// it is let in (a counted click, or the standing agreement). None = nothing lets it in.
     informatech_entree: Option<(String, crate::informatech_journal::Mode)>,
+    /// InformaTech C1 (R4): this connection's hold on the one place, from the right password to its end. Held for its
+    /// `Drop`, which gives the place back on every way out.
+    #[allow(dead_code)]
+    informatech_place: Option<crate::informatech_acces::Place>,
+    /// InformaTech C1 (R14): Some while THIS connection's request window is open, and only then does a click count.
+    informatech_fenetre: Option<InformatechFenetre>,
+    /// InformaTech C1 (R12): the token the server was asked with at the login; an answer about another one never acts.
+    informatech_jeton: Option<String>,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -634,6 +677,9 @@ impl Connection {
             portable: Default::default(),
             from_switch: false,
             informatech_entree: None,
+            informatech_place: None,
+            informatech_fenetre: None,
+            informatech_jeton: None,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -754,11 +800,26 @@ impl Connection {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
+                // InformaTech C1 (R7): no answer in 60 s = refused, counted in the pauses.
+                _ = informatech_fenetre_echue(conn.informatech_fenetre.as_ref().map(|f| f.depuis)) => {
+                    conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse).await;
+                    conn.send_login_error(INFORMATECH_SANS_REPONSE).await;
+                    conn.on_close("informatech: no answer", false).await;
+                    break;
+                }
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
-                            // InformaTech C1: the click is counted here for now; R6, R14 and R18 narrow it next.
-                            conn.informatech_entree = Some((crate::informatech_journal::nouvel_id(), crate::informatech_journal::Mode::Clic));
+                            // InformaTech C1 (R14, R18): counts only while THIS connection's window is open; anything
+                            // else is ignored and logged. The access is asked again at the click.
+                            match conn.informatech_clic().await {
+                                None => continue,
+                                Some(false) => {
+                                    conn.on_close("informatech: refused at the click", false).await;
+                                    break;
+                                }
+                                Some(true) => {}
+                            }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
@@ -769,6 +830,11 @@ impl Connection {
                             }
                         }
                         ipc::Data::Close => {
+                            // InformaTech C1 (R5, I4): « Refuser », X or Esc on an open request window.
+                            if conn.informatech_fenetre.is_some() {
+                                conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::Refusee).await;
+                                conn.send_login_error(INFORMATECH_REFUSEE).await;
+                            }
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
                             conn.send_close_reason_no_retry("").await;
@@ -2663,6 +2729,151 @@ impl Connection {
         state.failures = 0;
     }
 
+    /// InformaTech C1 (R1): the permanent password the service set (rotation) only. Temporary, preset and 2FA paths
+    /// are never accepted, whatever `verification-method` says.
+    fn informatech_mot_de_passe(&mut self) -> bool {
+        let (local_storage, local_salt) = Config::get_local_permanent_password_storage_and_salt();
+        if !local_storage.is_empty()
+            && local_permanent_password_storage_is_usable_for_auth(&local_storage, &local_salt)
+            && self.validate_password_storage(&local_storage)
+        {
+            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+            return true;
+        }
+        false
+    }
+
+    /// InformaTech C1: everything after the right password, in this order: the place (R4), the pauses (R5), the
+    /// token and the server (I1, R10), the standing agreement (R9), no session or a locked PC (R8, R19), then the
+    /// request window (R3, R20). True keeps the connection. Every refusal here shows nothing on the PC.
+    #[cfg(windows)]
+    async fn informatech_apres_mot_de_passe(&mut self) -> bool {
+        use crate::informatech_acces::{entree, service, Entree, Place, Refus};
+        use crate::informatech_journal::{essai, nouvel_id, Mode};
+        // R4: taken BEFORE the 5 s server call. « Busy » is never counted in the pauses.
+        let Some(place) = Place::prendre(self.inner.id()) else {
+            essai();
+            self.send_login_error(INFORMATECH_DEJA_CONNECTE).await;
+            return false;
+        };
+        // R5: « pause » refusals are not counted either.
+        let maintenant = service::maintenant_s();
+        if let Some(fin) = service::pauses().en_pause(maintenant) {
+            essai();
+            self.send_login_error(&format!("{INFORMATECH_EN_PAUSE} {} s.", fin - maintenant)).await;
+            return false;
+        }
+        // I1: no token, or one not trusted: refused, no window, a permanent access too.
+        let Some((jeton, reponse)) = service::demander_pour_ce_pc().await else {
+            service::journal("login refused: no trusted access token on this PC");
+            self.send_login_error(INFORMATECH_SANS_JETON).await;
+            return false;
+        };
+        match entree(&reponse, service::arret_local_en_attente(), service::maintenant_ms()) {
+            Entree::Refus(r) => {
+                log::info!("informatech: login refused by the server's answer: {}", r.mot());
+                // I1 b, c: a 410 may be the seconds of a new opening; « withdrawn » is never the reason given.
+                let texte = if r == Refus::Retire { INFORMATECH_PREPARATION } else { INFORMATECH_TERMINE };
+                self.send_login_error(texte).await;
+                false
+            }
+            Entree::Permanent => {
+                // R8, R19: the standing agreement enters with no session open and on a locked PC; the window shows
+                // as soon as a session opens.
+                self.informatech_place = Some(place);
+                self.informatech_jeton = Some(jeton);
+                self.informatech_entree = Some((nouvel_id(), Mode::Permanent));
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                self.try_start_cm_ipc();
+                self.try_start_cm(self.lr.my_id.clone(), self.lr.my_name.clone(), self.authorized);
+                true
+            }
+            Entree::Fenetre { technicien } => {
+                // R8: no Windows session, click mode: refused, no window, counted in `essais`.
+                if crate::platform::is_prelogin() {
+                    essai();
+                    self.send_login_error(INFORMATECH_PERSONNE).await;
+                    return false;
+                }
+                // R19: a window would sit under the lock screen. No pause.
+                if crate::platform::is_locked() {
+                    self.send_login_error(INFORMATECH_VERROUILLE).await;
+                    return false;
+                }
+                self.informatech_place = Some(place);
+                self.informatech_jeton = Some(jeton);
+                self.informatech_fenetre = Some(InformatechFenetre {
+                    id: nouvel_id(),
+                    montree_s: service::maintenant_s(),
+                    depuis: Instant::now(),
+                    verifiee: technicien.is_some(),
+                });
+                // R2: the connection manager starts only now. TODO lot 2 (R3, R6, R20): the window's own fields
+                // (verified or not, the server's name, the declared name and id) and the checked pipe.
+                self.try_start_cm_ipc();
+                self.try_start_cm(self.lr.my_id.clone(), self.lr.my_name.clone(), false);
+                true
+            }
+        }
+    }
+
+    /// Off Windows there is no InformaTech service: nothing gets in.
+    #[cfg(not(windows))]
+    async fn informatech_apres_mot_de_passe(&mut self) -> bool {
+        self.send_login_error(INFORMATECH_SANS_JETON).await;
+        false
+    }
+
+    /// InformaTech C1 (R14, R18): « Accepter ». None = ignored (no window of THIS connection open, or past its 60 s:
+    /// the timer refuses it); Some(false) = refused, the access ended meanwhile; Some(true) = the click is counted
+    /// and the one door (R17) will let this connection in.
+    async fn informatech_clic(&mut self) -> Option<bool> {
+        let Some(f) = self.informatech_fenetre.as_ref() else {
+            log::warn!("informatech: a click with no request window open for this connection, ignored");
+            return None;
+        };
+        if f.depuis.elapsed() >= INFORMATECH_FENETRE_MAX {
+            log::warn!("informatech: a click after the window's 60 s, ignored");
+            return None;
+        }
+        // R18: no answer = the click stands; withdrawn, ended or cut = refused.
+        #[cfg(windows)]
+        let refus = match crate::informatech_acces::service::demander_pour_ce_pc().await {
+            Some((jeton, r)) if Some(&jeton) == self.informatech_jeton.as_ref() => crate::informatech_acces::au_clic(&r).err(),
+            // The token changed or went since the login: not the access this window was for.
+            _ => Some(crate::informatech_acces::Refus::Retire),
+        };
+        #[cfg(not(windows))]
+        let refus = Some(crate::informatech_acces::Refus::Retire);
+        let f = self.informatech_fenetre.take()?;
+        #[cfg(windows)]
+        crate::informatech_journal::demande(&f.id, f.montree_s, crate::informatech_journal::Reponse::Acceptee, f.verifiee);
+        if let Some(r) = refus {
+            log::info!("informatech: click refused, the access ended meanwhile: {}", r.mot());
+            self.send_login_error(INFORMATECH_TERMINE).await;
+            return Some(false);
+        }
+        self.informatech_entree = Some((f.id, crate::informatech_journal::Mode::Clic));
+        Some(true)
+    }
+
+    /// InformaTech C1 (R5, I4): an open request window closes without a counted click: its `demande` line, and one
+    /// more refusal for the pauses of the whole PC.
+    async fn informatech_fermer_fenetre(&mut self, reponse: crate::informatech_journal::Reponse) {
+        let Some(f) = self.informatech_fenetre.take() else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            crate::informatech_journal::demande(&f.id, f.montree_s, reponse, f.verifiee);
+            let _ = tokio::task::spawn_blocking(crate::informatech_acces::service::compter_refus).await;
+        }
+        #[cfg(not(windows))]
+        let _ = (f, reponse);
+    }
+
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
         if password::temporary_enabled() {
             let password = password::temporary_password();
@@ -3103,86 +3314,23 @@ impl Connection {
                 return false;
             }
 
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                self.try_start_cm_ipc();
-            }
-
-            // https://github.com/rustdesk/rustdesk-server-pro/discussions/646
-            // `is_logon` is used to check login with `OPTION_ALLOW_LOGON_SCREEN_PASSWORD` == "Y".
-            // `is_logon_ui()` is a fallback for logon UI detection on Windows.
-            #[cfg(target_os = "windows")]
-            let is_logon = || {
-                crate::platform::is_prelogin() || crate::platform::is_locked() || {
-                    match crate::platform::is_logon_ui() {
-                        Ok(result) => result,
-                        Err(e) => {
-                            log::error!("Failed to detect logon UI: {:?}", e);
-                            false
-                        }
-                    }
-                }
-            };
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let is_logon = || crate::platform::is_prelogin() || crate::platform::is_locked();
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let is_logon = || crate::platform::is_prelogin();
-
-            let allow_logon_screen_password =
-                crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
-                    && is_logon();
-
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
-                || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
-            {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
-                    {
-                        return keep_alive;
-                    }
-                }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
-                if hbb_common::get_version_number(&lr.version)
-                    >= hbb_common::get_version_number("1.2.0")
-                {
-                    self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
-                        .await;
-                }
+            // InformaTech C1 (R1, R2; Scylla A.1): one path for every login, in every mode. The permanent password
+            // first, with its failure limits; empty or wrong: refused, counted, one same answer, and NOTHING shown on
+            // the PC (no connection manager is started before the right password). The approve-mode branch, the
+            // recent-session shortcut, the empty-password branch and the logon-screen fallback are gone.
+            let (failure, res) = self.check_failure(0).await;
+            if !res {
                 return true;
-            } else if self.is_recent_session(false) {
-                if !self.send_logon_response_and_keep_alive().await {
-                    return false;
-                }
-                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
-            } else if lr.password.is_empty() {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
-                    {
-                        return keep_alive;
-                    }
-                }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
-            } else {
-                let (failure, res) = self.check_failure(0).await;
-                if !res {
-                    return true;
-                }
-                if !self.validate_password(allow_logon_screen_password) {
-                    self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
-                    self.check_update_temporary_password(false);
-                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
-                        .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
-                } else {
-                    self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
-                    if !self.send_logon_response_and_keep_alive().await {
-                        return false;
-                    }
-                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
-                }
             }
+            if lr.password.is_empty() || !self.informatech_mot_de_passe() {
+                self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
+                #[cfg(windows)]
+                crate::informatech_journal::essai();
+                self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG).await;
+                return true;
+            }
+            self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
+            return self.informatech_apres_mot_de_passe().await;
         } else if let Some(message::Union::Auth2fa(tfa)) = msg.union {
             // A 2FA response may arrive after click authorization has completed.
             // Ignore it unless this connection is still waiting for the response.
@@ -5347,6 +5495,11 @@ impl Connection {
             return;
         }
         self.closed = true;
+        // InformaTech C1 (R5, I4): the viewer left, the manager died, or the login timed out with the window open: a
+        // window that led nowhere, written and counted like no answer.
+        if self.informatech_fenetre.is_some() {
+            self.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse).await;
+        }
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //
