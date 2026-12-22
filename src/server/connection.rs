@@ -471,6 +471,8 @@ pub struct Connection {
     informatech_fenetre: Option<InformatechFenetre>,
     /// InformaTech C1 (R12): the token the server was asked with at the login; an answer about another one never acts.
     informatech_jeton: Option<String>,
+    /// InformaTech C1 (R4): when the ping now waiting for its answer was sent, ms since 1970 UTC.
+    informatech_ping_ms: u64,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -682,6 +684,7 @@ impl Connection {
             informatech_place: None,
             informatech_fenetre: None,
             informatech_jeton: None,
+            informatech_ping_ms: 0,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -1257,6 +1260,10 @@ impl Connection {
                     #[cfg(windows)]
                     conn.portable_check();
                     conn.informatech_verifier_hub();
+                    if conn.informatech_remplacee() {
+                        conn.on_close("informatech: replaced after a drop", false).await;
+                        break;
+                    }
                     if let Some(texte) = conn.informatech_fenetre_a_fermer() {
                         conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse, false).await;
                         conn.send_login_error(texte).await;
@@ -1283,6 +1290,7 @@ impl Connection {
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
                     if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
+                        conn.informatech_ping_ms = hbb_common::get_time().max(0) as u64;
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
@@ -2001,6 +2009,10 @@ impl Connection {
             return false;
         }
         self.authorized = true;
+        // InformaTech C1 (R4): past the one door, this connection may be taken over after a drop.
+        if let Some(p) = self.informatech_place.as_ref() {
+            p.vie().marquer_entree();
+        }
         self.unauthorized_id = None;
         // One-time means gone once it has let a peer in, not once that peer
         // leaves. This session's later logins come in on the password the
@@ -2771,21 +2783,32 @@ impl Connection {
     async fn informatech_apres_mot_de_passe(&mut self) -> bool {
         use crate::informatech_acces::{entree, identifiant_affiche, nom_affiche, service, Entree, Place, Refus};
         use crate::informatech_journal::{essai, nouvel_id, Mode};
-        // R4: taken BEFORE the 5 s server call. « Busy » is never counted in the pauses.
-        let Some(place) = Place::prendre(self.inner.id()) else {
-            essai();
-            self.send_login_error(INFORMATECH_DEJA_CONNECTE).await;
-            return false;
-        };
-        // R5: « pause » refusals are not counted either.
+        // R5 first, so that a PC in pause takes nobody's place (R4). « Pause » refusals are not counted.
         let maintenant = service::maintenant_s();
         if let Some(fin) = service::pauses().en_pause(maintenant) {
             essai();
             self.send_login_error(&format!("{INFORMATECH_EN_PAUSE} {} s.", fin - maintenant)).await;
             return false;
         }
+        // R4: taken BEFORE the 5 s server call; or, from a connection that went silent, after up to 5 s with the
+        // server asked meanwhile. « Busy » is never counted in the pauses.
+        let (place, deja_demande) = match Place::prendre(self.inner.id()) {
+            Some(p) => (p, None),
+            None => match self.informatech_reprise().await {
+                Some((p, demande)) => (p, Some(demande)),
+                None => {
+                    essai();
+                    self.send_login_error(INFORMATECH_DEJA_CONNECTE).await;
+                    return false;
+                }
+            },
+        };
+        let demande = match deja_demande {
+            Some(d) => d,
+            None => service::demander_pour_ce_pc().await,
+        };
         // I1: no token, or one not trusted: refused, no window, a permanent access too.
-        let Some((jeton, reponse)) = service::demander_pour_ce_pc().await else {
+        let Some((jeton, reponse)) = demande else {
             service::journal("login refused: no trusted access token on this PC");
             self.send_login_error(INFORMATECH_SANS_JETON).await;
             return false;
@@ -2852,6 +2875,41 @@ impl Connection {
         }
     }
 
+    /// InformaTech C1 (R4 after a drop; Argos B, Scylla's sixth addendum): the place is held by a connection that is IN.
+    /// Up to 5 s from this login's arrival, measured here and never in the old connection's loop (it may sit 12 s in a
+    /// send): the answer to a ping it SENT after that arrival = alive, and this login is told « already connected ».
+    /// None = it is closed: marked replaced (no lock at its close), unsubscribed here so it gets no more screen, its
+    /// keys and mouse do nothing. `/valide` is asked during the wait (point 3: this login reaches the `--cm` before
+    /// the old connection leaves it). Some = the place, and the server's answer.
+    #[cfg(windows)]
+    async fn informatech_reprise(
+        &mut self,
+    ) -> Option<(crate::informatech_acces::Place, Option<(String, crate::informatech_acces::Reponse)>)> {
+        use crate::informatech_acces::{service, Place, REPRISE_MAX_MS};
+        let (ancien, vie) = Place::occupant_entre()?;
+        let arrivee = hbb_common::get_time().max(0) as u64;
+        let attente = async {
+            let fin = Instant::now() + Duration::from_millis(REPRISE_MAX_MS);
+            while Instant::now() < fin {
+                if vie.vivante_depuis(arrivee) {
+                    return true;
+                }
+                sleep(0.1).await;
+            }
+            vie.vivante_depuis(arrivee)
+        };
+        let (vivante, demande) = tokio::join!(attente, service::demander_pour_ce_pc());
+        if vivante {
+            return None;
+        }
+        let place = Place::reprendre(self.inner.id(), ancien)?;
+        if let Some(s) = self.server.upgrade() {
+            s.write().unwrap().informatech_retirer(ancien);
+        }
+        service::journal("a silent connection gave its place to a new login (R4)");
+        Some((place, demande))
+    }
+
     /// Off Windows there is no InformaTech service: nothing gets in.
     #[cfg(not(windows))]
     async fn informatech_apres_mot_de_passe(&mut self) -> bool {
@@ -2908,6 +2966,11 @@ impl Connection {
         }
         #[cfg(not(windows))]
         let _ = (f, reponse, compter);
+    }
+
+    /// InformaTech C1 (R4): a newcomer took this connection's place after a drop.
+    fn informatech_remplacee(&self) -> bool {
+        self.informatech_place.as_ref().map_or(false, |p| p.vie().remplacee())
     }
 
     /// InformaTech C1 (R19, R20): checked every second while this connection's window is open. Some(text) = close
@@ -3247,6 +3310,11 @@ impl Connection {
     }
 
     async fn on_message(&mut self, msg: Message) -> bool {
+        // InformaTech C1 (R4): replaced after a drop: nothing it sends does anything any more.
+        if self.informatech_remplacee() {
+            self.on_close("informatech: replaced after a drop", false).await;
+            return false;
+        }
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
@@ -3446,6 +3514,10 @@ impl Connection {
             } else {
                 if let Some(tm) = self.last_test_delay {
                     self.last_test_delay = None;
+                    // InformaTech C1 (R4): a sign of life for a newcomer waiting to take this place.
+                    if let Some(p) = self.informatech_place.as_ref() {
+                        p.vie().reponse_au_ping(self.informatech_ping_ms);
+                    }
                     let new_delay = tm.elapsed().as_millis() as u32;
                     video_service::VIDEO_QOS
                         .lock()
@@ -5561,6 +5633,9 @@ impl Connection {
             return;
         }
         self.closed = true;
+        // InformaTech C1 (R4, Scylla's sixth addendum 2): a connection replaced after a drop never locks the PC,
+        // whatever way out its caller took, or R19 would refuse the newcomer.
+        let lock = lock && !self.informatech_remplacee();
         // InformaTech C1 (R5, I4): the viewer left, the manager died, or the login timed out with the window open: a
         // window that led nowhere, written and counted like no answer.
         if self.informatech_fenetre.is_some() {
@@ -8576,5 +8651,37 @@ mod test {
         let presente = cm.find("if let Some(p) = crate::informatech_cm::presentation() {").expect("presentation");
         let tache = cm.find("IpcTaskRunner::<T>::ipc_task(conn, cm).await;").expect("task");
         assert!(presente < tache);
+    }
+
+    /// InformaTech C1 R4 after a drop (test 29; Scylla's sixth addendum 1 to 3): decided at 5 s outside the old loop,
+    /// `/valide` asked during the wait, the old one unsubscribed at once, never locked at its close, deaf after it.
+    #[test]
+    fn informatech_c1_r4_takeover_after_a_drop() {
+        let tout = include_str!("connection.rs");
+        let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
+        let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
+        let reprise = place("async fn informatech_reprise(");
+        let corps = &src[reprise..reprise + src[reprise..].find("\n    }\n").expect("end")];
+        assert!(corps.contains("tokio::join!(attente, service::demander_pour_ce_pc())"));
+        assert!(corps.contains("vie.vivante_depuis(arrivee)"));
+        assert!(corps.find("Place::reprendre(").unwrap() < corps.find("informatech_retirer(ancien)").unwrap());
+        // The pause comes before the place: a PC in pause takes nobody's place.
+        let login = place("async fn informatech_apres_mot_de_passe(&mut self) -> bool {");
+        assert!(src[login..].find("service::pauses().en_pause(").unwrap() < src[login..].find("Place::prendre(").unwrap());
+        // A ping's answer is a sign of life only for the time that ping was sent.
+        let envoi = place("conn.last_test_delay = Some(Instant::now());");
+        assert!(src[envoi..envoi + 200].contains("conn.informatech_ping_ms = hbb_common::get_time()"));
+        assert!(src.contains("p.vie().reponse_au_ping(self.informatech_ping_ms);"));
+        // Past the one door only.
+        let porte = place("        self.authorized = true;\n");
+        assert!(src[porte..porte + 300].contains("p.vie().marquer_entree();"));
+        // Replaced: no lock whatever the caller passes, closed by its timer, deaf to what it receives.
+        let fermeture = place("async fn on_close(&mut self, reason: &str, lock: bool) {");
+        let remplacee = fermeture + src[fermeture..].find("let lock = lock && !self.informatech_remplacee();").expect("lock");
+        assert!(remplacee < fermeture + src[fermeture..].find("lock_screen().await;").expect("lock_screen"));
+        let message = place("async fn on_message(&mut self, msg: Message) -> bool {");
+        assert!(src[message..message + 300].contains("if self.informatech_remplacee() {"));
+        let minuterie = place("                    conn.informatech_verifier_hub();\n");
+        assert!(src[minuterie..minuterie + 200].contains("if conn.informatech_remplacee() {"));
     }
 }

@@ -516,6 +516,17 @@ impl Server {
         self.update_enable_retina();
     }
 
+    /// InformaTech C1 (R4): a connection replaced after a drop gets no more screen, sound or anything from the
+    /// services, at once, whatever its own loop is doing. Its loop closes it later (lock off).
+    pub fn informatech_retirer(&mut self, id: i32) {
+        for s in self.services.values() {
+            s.on_unsubscribe(id);
+        }
+        self.connections.remove(&id);
+        #[cfg(target_os = "macos")]
+        self.update_enable_retina();
+    }
+
     pub fn close_connections(&mut self) {
         let conn_inners: Vec<_> = self.connections.values_mut().collect();
         for c in conn_inners {

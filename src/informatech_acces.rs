@@ -433,51 +433,158 @@ mod tests {
         assert!(q.octets().len() < MAX_FICHIER_PAUSES);
     }
 
+    /// The place is one static: its tests run one at a time.
+    static SEUL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn r4_one_place_given_back_on_every_way_out() {
+        let _seul = SEUL.lock().unwrap_or_else(|e| e.into_inner());
         let a = Place::prendre(1001).expect("free");
         assert!(Place::prendre(1002).is_none(), "a second login while the first holds it");
         drop(a);
         let b = Place::prendre(1002).expect("given back");
         assert_eq!(b.conn_id(), 1002);
         // A guard of another connection never frees the place it does not hold.
-        drop(Place(1001));
+        drop(Place(1001, Default::default()));
         assert!(Place::prendre(1003).is_none());
         drop(b);
         assert!(Place::prendre(1003).is_some());
+    }
+
+    #[test]
+    fn r4_test29_a_silent_connection_gives_its_place() {
+        // One test owns the static place at a time: ids apart from the test above, and taken back at the end.
+        let _seul = SEUL.lock().unwrap_or_else(|e| e.into_inner());
+        let ancienne = Place::prendre(2001).expect("free");
+        // A login in progress or a request window: never taken over.
+        assert!(Place::occupant_entre().is_none());
+        assert!(Place::reprendre(2002, 2001).is_none());
+        ancienne.vie().marquer_entree();
+        let (id, vie) = Place::occupant_entre().expect("in");
+        assert_eq!(id, 2001);
+        // A reply to a ping sent BEFORE the newcomer arrived is no sign of life; one sent after it is.
+        let arrivee = 1_766_400_000_000u64;
+        vie.reponse_au_ping(arrivee - 1);
+        assert!(!vie.vivante_depuis(arrivee));
+        vie.reponse_au_ping(arrivee + 900);
+        assert!(vie.vivante_depuis(arrivee));
+        vie.reponse_au_ping(arrivee - 5);
+        assert!(vie.vivante_depuis(arrivee), "a late old answer never moves it back");
+        // Silent: taken over, the old one marked before the place moves; its guard frees nothing now.
+        let neuve = Place::reprendre(2002, 2001).expect("taken over");
+        assert!(ancienne.vie().remplacee());
+        assert!(!neuve.vie().remplacee() && !neuve.vie().entree());
+        assert!(Place::reprendre(2003, 2001).is_none(), "only from the one in place");
+        drop(ancienne);
+        assert!(Place::prendre(2003).is_none(), "the newcomer still holds it");
+        drop(neuve);
+        assert!(Place::prendre(2003).is_some());
     }
 }
 
 /// R4: one at a time for the whole `--server` process. The place is taken right after the right password, BEFORE
 /// the server call, and given back on every way out by dropping the guard (Argos C): two logins in those 5 s cannot
 /// both pass. An open connection keeps its guard for its whole life.
-static PLACE: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+///
+/// R4 after a drop (Argos B, Scylla's sixth addendum): a holder that is IN (past the one door) can be taken over. The
+/// newcomer with the right password waits up to `REPRISE_MAX_MS` from its own arrival; a sign of life of the holder
+/// = the answer to a ping it SENT after that arrival (a reply already waiting unread is no sign). None = the holder is
+/// closed: marked `remplacee` (read by its own loop and by its `on_close`, never locked then) and the place changes
+/// hands. A request window or a login in progress is never taken over.
+static PLACE: std::sync::Mutex<Option<(i32, std::sync::Arc<Vie>)>> = std::sync::Mutex::new(None);
+
+/// R4: how long a newcomer waits for a sign of life of the connection in place.
+pub(crate) const REPRISE_MAX_MS: u64 = 5_000;
+
+/// R4: what a newcomer may read of the connection holding the place, and what it may set.
+#[derive(Debug, Default)]
+pub(crate) struct Vie {
+    entree: std::sync::atomic::AtomicBool,
+    /// When the last ping that got its answer was SENT, ms since 1970 UTC.
+    ping_repondu_ms: std::sync::atomic::AtomicU64,
+    remplacee: std::sync::atomic::AtomicBool,
+}
+
+impl Vie {
+    /// The holder is past the one door (R17).
+    pub(crate) fn marquer_entree(&self) {
+        self.entree.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn entree(&self) -> bool {
+        self.entree.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The answer to the ping sent at `envoye_ms` came back.
+    pub(crate) fn reponse_au_ping(&self, envoye_ms: u64) {
+        self.ping_repondu_ms.fetch_max(envoye_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A sign of life counted for a newcomer that arrived at `arrivee_ms`.
+    pub(crate) fn vivante_depuis(&self, arrivee_ms: u64) -> bool {
+        self.ping_repondu_ms.load(std::sync::atomic::Ordering::SeqCst) >= arrivee_ms
+    }
+
+    pub(crate) fn remplacee(&self) -> bool {
+        self.remplacee.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 #[derive(Debug)]
-pub(crate) struct Place(i32);
+pub(crate) struct Place(i32, std::sync::Arc<Vie>);
 
 impl Place {
+    fn verrou() -> std::sync::MutexGuard<'static, Option<(i32, std::sync::Arc<Vie>)>> {
+        PLACE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// None when another connection or request holds it.
     pub(crate) fn prendre(conn_id: i32) -> Option<Place> {
-        let mut p = PLACE.lock().unwrap_or_else(|e| e.into_inner());
-        match *p {
-            Some(autre) if autre != conn_id => None,
-            _ => {
-                *p = Some(conn_id);
-                Some(Place(conn_id))
+        let mut p = Self::verrou();
+        match p.as_ref() {
+            Some((autre, _)) if *autre != conn_id => None,
+            Some((_, vie)) => Some(Place(conn_id, vie.clone())),
+            None => {
+                let vie = std::sync::Arc::new(Vie::default());
+                *p = Some((conn_id, vie.clone()));
+                Some(Place(conn_id, vie))
             }
+        }
+    }
+
+    /// R4: the connection holding the place, only if it is IN (a request window or a login is never taken over).
+    pub(crate) fn occupant_entre() -> Option<(i32, std::sync::Arc<Vie>)> {
+        Self::verrou().as_ref().filter(|(_, v)| v.entree()).map(|(id, v)| (*id, v.clone()))
+    }
+
+    /// R4: the newcomer `conn_id` takes the place of `ancien`, still holding it and IN; `ancien` is marked replaced
+    /// first. None = the place changed meanwhile.
+    pub(crate) fn reprendre(conn_id: i32, ancien: i32) -> Option<Place> {
+        let mut p = Self::verrou();
+        match p.as_ref() {
+            Some((id, vie)) if *id == ancien && vie.entree() => {
+                vie.remplacee.store(true, std::sync::atomic::Ordering::SeqCst);
+                let neuve = std::sync::Arc::new(Vie::default());
+                *p = Some((conn_id, neuve.clone()));
+                Some(Place(conn_id, neuve))
+            }
+            _ => None,
         }
     }
 
     pub(crate) fn conn_id(&self) -> i32 {
         self.0
     }
+
+    pub(crate) fn vie(&self) -> &Vie {
+        &self.1
+    }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut p = PLACE.lock().unwrap_or_else(|e| e.into_inner());
-        if *p == Some(self.0) {
+        let mut p = Self::verrou();
+        if p.as_ref().map(|(id, _)| *id) == Some(self.0) {
             *p = None;
         }
     }
