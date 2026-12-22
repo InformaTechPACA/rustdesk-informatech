@@ -581,10 +581,9 @@ impl Client {
             .await;
         }
         let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
-        }
+        // InformaTech (Argos P4 on 25548c00): not `select_ok`, which returns the LAST error and would let a plain
+        // failure of the TCP-punch fallback mask an identity refusal (« Connection Error » and the retry back).
+        informatech_premier_ok_garde_refus(connect_futures).await
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -5042,12 +5041,43 @@ pub async fn confirm_insecure_connection(
     false
 }
 
+/// InformaTech (Argos P4 on 25548c00): `select_ok` for the connection race, except that when every attempt fails an
+/// identity refusal wins over any other error, whatever order they fail in. The first success wins and the other
+/// attempts are dropped, as with `select_ok`.
+async fn informatech_premier_ok_garde_refus<T, F>(tentatives: Vec<F>) -> ResultType<T>
+where
+    F: std::future::Future<Output = ResultType<T>> + Unpin,
+{
+    use hbb_common::futures::stream::{FuturesUnordered, StreamExt};
+    let mut en_cours: FuturesUnordered<F> = tentatives.into_iter().collect();
+    let mut refus = None;
+    let mut derniere = None;
+    while let Some(resultat) = en_cours.next().await {
+        match resultat {
+            Ok(v) => return Ok(v),
+            Err(e) if refus.is_none() && e.downcast_ref::<crate::common::RefusIdentite>().is_some() => refus = Some(e),
+            Err(e) => derniere = Some(e),
+        }
+    }
+    Err(refus.or(derniere).unwrap_or_else(|| anyhow!("no connection attempt")))
+}
+
 /// InformaTech (S-086, Scylla 22/11): the box of a connection error of kind `RefusIdentite`, decided by the TYPE (never
 /// by the text): its own title, the user text without the technical cause, and a title that is not « Connection
 /// Error », so `check_if_retry` and Flutter's `shouldAutoRetryOnOffline` never reconnect. None for any other error.
 pub fn informatech_boite_refus(err: &hbb_common::anyhow::Error) -> Option<(&'static str, String)> {
     err.downcast_ref::<crate::common::RefusIdentite>()
         .map(|r| (crate::common::TITRE_REFUS_IDENTITE, r.to_string()))
+}
+
+/// InformaTech (Argos P5 on 25548c00): a connection error to the user, the refusal box for a `RefusIdentite` (no
+/// « Connection Error », so no retry), upstream's `on_establish_connection_error` for anything else. For the callers
+/// that hold an `Interface` (port forwards and tunnels); the session's io_loop does the same inline.
+pub fn informatech_erreur_connexion(interface: &impl Interface, err: &hbb_common::anyhow::Error) {
+    match informatech_boite_refus(err) {
+        Some((titre, texte)) => interface.msgbox("error", titre, &texte, ""),
+        None => interface.on_establish_connection_error(err.to_string()),
+    }
 }
 
 /// Keycode for key events.
@@ -6123,6 +6153,142 @@ mod informatech_s086_refus_p3 {
         assert!(informatech_boite_refus(&relaye).is_some());
         let avec_contexte = Err::<(), _>(informatech_refus_sans_chiffrement("x")).context("relay").unwrap_err();
         assert!(informatech_boite_refus(&avec_contexte).is_some());
+    }
+}
+
+#[cfg(test)]
+mod informatech_p4_course_garde_refus {
+    use super::{informatech_boite_refus, informatech_premier_ok_garde_refus};
+    use crate::common::informatech_refus_sans_chiffrement;
+    use hbb_common::{
+        anyhow::anyhow,
+        futures::future::{BoxFuture, FutureExt},
+        ResultType,
+    };
+
+    /// Fails (or succeeds) after `tours` yields, so the order in which the attempts end is set by the test.
+    fn tentative(tours: usize, r: ResultType<u8>) -> BoxFuture<'static, ResultType<u8>> {
+        async move {
+            for _ in 0..tours {
+                hbb_common::tokio::task::yield_now().await;
+            }
+            r
+        }
+        .boxed()
+    }
+
+    /// Argos P4: the preferred attempt is refused first, the TCP-punch fallback then fails plainly. `select_ok` would
+    /// return the plain error; the refusal must come back, so the user gets the refusal box and no retry.
+    #[tokio::test]
+    async fn informatech_refusal_first_plain_error_last_keeps_the_refusal() {
+        let e = informatech_premier_ok_garde_refus(vec![
+            tentative(0, Err(informatech_refus_sans_chiffrement("p4 test"))),
+            tentative(5, Err(anyhow!("Failed to connect via rendezvous server"))),
+        ])
+        .await
+        .unwrap_err();
+        assert!(informatech_boite_refus(&e).is_some(), "{e}");
+    }
+
+    /// The other order: the plain error first, the refusal last.
+    #[tokio::test]
+    async fn informatech_plain_error_first_refusal_last_keeps_the_refusal() {
+        let e = informatech_premier_ok_garde_refus(vec![
+            tentative(0, Err(anyhow!("Failed to connect via rendezvous server"))),
+            tentative(5, Err(informatech_refus_sans_chiffrement("p4 test"))),
+        ])
+        .await
+        .unwrap_err();
+        assert!(informatech_boite_refus(&e).is_some(), "{e}");
+    }
+
+    /// Unchanged otherwise: a success wins over an earlier refusal (that attempt was refused, the other one is
+    /// secured on its own), and with no refusal the last error comes back as with `select_ok`.
+    #[tokio::test]
+    async fn informatech_success_wins_and_plain_errors_keep_select_ok_behaviour() {
+        let ok = informatech_premier_ok_garde_refus(vec![
+            tentative(0, Err(informatech_refus_sans_chiffrement("p4 test"))),
+            tentative(5, Ok(7)),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(ok, 7);
+        let e = informatech_premier_ok_garde_refus(vec![
+            tentative(0, Err(anyhow!("first"))),
+            tentative(5, Err(anyhow!("last"))),
+        ])
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "last");
+        assert!(informatech_premier_ok_garde_refus(Vec::<BoxFuture<'static, ResultType<u8>>>::new()).await.is_err());
+    }
+
+    /// Pinned at the source (Argos P3): `_start` races its attempts through `informatech_premier_ok_garde_refus`; an
+    /// upstream merge that puts `select_ok` back there would drop the refusal and stays green without this.
+    #[test]
+    fn informatech_start_never_races_with_select_ok() {
+        let source = include_str!("client.rs");
+        let debut = source.find("async fn _start(").expect("_start");
+        let fin = source.find("async fn _start_inner(").expect("_start_inner");
+        let corps = &source[debut..fin];
+        assert!(corps.contains("informatech_premier_ok_garde_refus("), "_start no longer keeps the refusal");
+        assert!(!corps.contains("select_ok("), "_start races with select_ok again");
+    }
+}
+
+#[cfg(test)]
+mod informatech_p5_tunnel_refus {
+    use super::*;
+    use crate::common::{informatech_refus_sans_chiffrement, TEXTE_REFUS_IDENTITE, TITRE_REFUS_IDENTITE};
+
+    /// Records every box it is asked to show.
+    #[derive(Clone, Default)]
+    struct Fenetre {
+        lc: Arc<RwLock<LoginConfigHandler>>,
+        boites: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl Interface for Fenetre {
+        fn send(&self, _data: Data) {}
+        fn msgbox(&self, _msgtype: &str, title: &str, text: &str, _link: &str) {
+            self.boites.lock().unwrap().push((title.to_owned(), text.to_owned()));
+        }
+        fn handle_login_error(&self, _err: &str) -> bool {
+            false
+        }
+        fn handle_peer_info(&self, _pi: PeerInfo) {}
+        fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
+        async fn handle_hash(&self, _pass: &str, _hash: Hash, _peer: &mut Stream) -> bool {
+            false
+        }
+        async fn handle_login_from_ui(&self, _u: String, _p: String, _pw: String, _r: bool, _peer: &mut Stream) {}
+        async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
+        fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
+            self.lc.clone()
+        }
+    }
+
+    /// Argos P5: a refused tunnel gets the refusal box, never « Connection Error » (which brings the retry back);
+    /// any other error keeps upstream's box.
+    #[test]
+    fn informatech_tunnel_refusal_gets_the_refusal_box() {
+        let f = Fenetre::default();
+        informatech_erreur_connexion(&f, &informatech_refus_sans_chiffrement("p5 test"));
+        informatech_erreur_connexion(&f, &anyhow!("Connection reset"));
+        let boites = f.boites.lock().unwrap().clone();
+        assert_eq!(boites.len(), 2, "{boites:?}");
+        assert_eq!(boites[0], (TITRE_REFUS_IDENTITE.to_owned(), TEXTE_REFUS_IDENTITE.to_owned()));
+        assert_eq!(boites[1].0, "Connection Error");
+    }
+
+    /// Pinned at the source: port_forward.rs reports a connection error only through `informatech_erreur_connexion`,
+    /// so an upstream merge that puts the bare call back fails here.
+    #[test]
+    fn informatech_port_forward_never_calls_the_bare_error_box() {
+        let source = include_str!("port_forward.rs");
+        assert!(!source.contains(".on_establish_connection_error("), "port_forward.rs bypasses the refusal box");
+        assert_eq!(source.matches("informatech_erreur_connexion(").count(), 2);
     }
 }
 
