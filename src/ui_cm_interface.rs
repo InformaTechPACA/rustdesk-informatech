@@ -152,6 +152,10 @@ pub struct Client {
     /// S-098b: the technician may copy from this PC's clipboard during this session.
     #[serde(default)]
     pub informatech_presse_papiers_client: bool,
+    /// InformaTech C1 (R3): Some while this row is a request window: true = verified (the server's name, no id
+    /// line), false = not verified (declared name and id, already filtered by the service). None = no window.
+    #[serde(default)]
+    pub informatech_verifiee: Option<bool>,
     #[serde(skip)]
     #[cfg(not(any(target_os = "ios")))]
     tx: UnboundedSender<Data>,
@@ -250,6 +254,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         block_input: bool,
         privacy_mode: bool,
         from_switch: bool,
+        informatech_verifiee: Option<bool>,
         #[cfg(not(any(target_os = "ios")))] tx: mpsc::UnboundedSender<Data>,
     ) {
         let client = Client {
@@ -277,6 +282,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             in_voice_call: false,
             incoming_voice_call: false,
             informatech_presse_papiers_client: false,
+            informatech_verifiee,
         };
         CLIENTS
             .write()
@@ -574,9 +580,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         Ok(Some(data)) => {
                             match data {
-                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch} => {
+                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, informatech_verifiee} => {
                                     log::debug!("conn_id: {}", id);
-                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, self.tx.clone());
+                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, informatech_verifiee, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
@@ -885,10 +891,19 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
                 match result {
                     Ok(stream) => {
                         log::debug!("Got new connection");
-                        tokio::spawn(IpcTaskRunner::<T>::ipc_task(
-                            Connection::new(stream),
-                            cm.clone(),
-                        ));
+                        // InformaTech C1 (R6): a `--cm` the service started speaks first on every pipe, with its
+                        // one-time number and pid; the service reads nothing else before it has checked them.
+                        let cm = cm.clone();
+                        tokio::spawn(async move {
+                            let mut conn = Connection::new(stream);
+                            if let Some(p) = crate::informatech_cm::presentation() {
+                                if let Err(e) = conn.send(&p).await {
+                                    log::warn!("informatech: could not introduce this connection manager: {e}");
+                                    return;
+                                }
+                            }
+                            IpcTaskRunner::<T>::ipc_task(conn, cm).await;
+                        });
                     }
                     Err(err) => {
                         log::error!("Couldn't get cm client: {:?}", err);
@@ -955,6 +970,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                     block_input,
                     privacy_mode,
                     from_switch,
+                    None,
                     tx.clone(),
                 );
             }

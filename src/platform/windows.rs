@@ -887,6 +887,28 @@ pub fn run_exe_in_cur_session(
     }
 }
 
+/// InformaTech C1 (R6, R20): like `run_exe_in_session` (as the session's user, hidden), but the process handle is
+/// given back instead of leaked, so the caller knows the pid and whether it still runs. The caller closes it.
+pub fn run_exe_in_session_process(exe: &str, arg: Vec<&str>, session_id: DWORD) -> ResultType<HANDLE> {
+    use std::os::windows::ffi::OsStrExt;
+    let cmd = format!("\"{}\" {}", exe, arg.join(" "),);
+    let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
+        .encode_wide()
+        .chain(Some(0).into_iter())
+        .collect();
+    let mut token_pid = 0;
+    let h = unsafe { LaunchProcessWin(wstr.as_ptr(), session_id, TRUE, FALSE, &mut token_pid) };
+    if h.is_null() {
+        bail!(
+            "Failed to launch {:?} with session id {}: {}",
+            arg,
+            session_id,
+            io::Error::last_os_error()
+        );
+    }
+    Ok(h)
+}
+
 pub fn run_exe_in_session(
     exe: &str,
     arg: Vec<&str>,

@@ -341,6 +341,10 @@ pub enum Data {
         block_input: bool,
         privacy_mode: bool,
         from_switch: bool,
+        /// InformaTech C1 (R3): Some while this is a request window: true = verified (the server's name only, no id
+        /// line), false = not verified (the declared name and id, filtered). None = no request window.
+        #[serde(default)]
+        informatech_verifiee: Option<bool>,
     },
     ChatMessage {
         text: String,
@@ -408,6 +412,15 @@ pub enum Data {
     #[cfg(windows)]
     ControlledSessionCount(usize),
     CmErr(String),
+    /// InformaTech C1 (R6): the first message of a `--cm` the service started, on each pipe it serves: the one-time
+    /// number of its command line and its own process id. Checked by informatech_cm before anything else is read.
+    InformatechCm {
+        nonce: String,
+        pid: u32,
+    },
+    /// InformaTech C1 (R6), inside the service only: the checked `--cm` pipe is gone. true = it had been reached (the
+    /// window was shown, then lost), false = no checked `--cm` could be reached (nothing shown).
+    InformatechCmPerdu(bool),
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error

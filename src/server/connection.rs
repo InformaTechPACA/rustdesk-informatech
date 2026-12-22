@@ -377,6 +377,8 @@ const INFORMATECH_TERMINE: &str = "L'accès à ce poste est terminé.";
 const INFORMATECH_SANS_JETON: &str = "L'accès n'est pas ouvert sur ce poste.";
 const INFORMATECH_PERSONNE: &str = "Personne n'est connecté à Windows sur ce poste : la demande ne peut pas être montrée.";
 const INFORMATECH_VERROUILLE: &str = "PC verrouillé.";
+const INFORMATECH_SESSION_CHANGEE: &str = "La session Windows a changé sur ce poste.";
+const INFORMATECH_NON_MONTREE: &str = "La demande n'a pas pu être montrée sur ce poste.";
 const INFORMATECH_REFUSEE: &str = "Le client a refusé la connexion.";
 const INFORMATECH_SANS_REPONSE: &str = "Le client n'a pas répondu.";
 
@@ -802,7 +804,7 @@ impl Connection {
                 }
                 // InformaTech C1 (R7): no answer in 60 s = refused, counted in the pauses.
                 _ = informatech_fenetre_echue(conn.informatech_fenetre.as_ref().map(|f| f.depuis)) => {
-                    conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse).await;
+                    conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse, true).await;
                     conn.send_login_error(INFORMATECH_SANS_REPONSE).await;
                     conn.on_close("informatech: no answer", false).await;
                     break;
@@ -832,7 +834,7 @@ impl Connection {
                         ipc::Data::Close => {
                             // InformaTech C1 (R5, I4): « Refuser », X or Esc on an open request window.
                             if conn.informatech_fenetre.is_some() {
-                                conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::Refusee).await;
+                                conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::Refusee, true).await;
                                 conn.send_login_error(INFORMATECH_REFUSEE).await;
                             }
                             conn.chat_unanswered = false; // seen
@@ -860,6 +862,18 @@ impl Connection {
                                 break;
                             }
                         }
+                        // InformaTech C1 (R6): the checked `--cm` pipe is gone. A window that was shown and is gone
+                        // = refused like no answer (counted); one that could not be shown = refused, no pause.
+                        ipc::Data::InformatechCmPerdu(montree) => {
+                            if conn.informatech_fenetre.is_some() {
+                                conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse, montree).await;
+                                conn.send_login_error(if montree { INFORMATECH_SANS_REPONSE } else { INFORMATECH_NON_MONTREE }).await;
+                            }
+                            conn.on_close("informatech: connection manager gone", false).await;
+                            break;
+                        }
+                        // Only ever the first message on the pipe, read and checked by informatech_cm.
+                        ipc::Data::InformatechCm { .. } => {}
                         ipc::Data::ChatMessage{text} => {
                             let mut misc = Misc::new();
                             misc.set_chat_message(ChatMessage {
@@ -1243,6 +1257,12 @@ impl Connection {
                     #[cfg(windows)]
                     conn.portable_check();
                     conn.informatech_verifier_hub();
+                    if let Some(texte) = conn.informatech_fenetre_a_fermer() {
+                        conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse, false).await;
+                        conn.send_login_error(texte).await;
+                        conn.on_close("informatech: window closed by the session", false).await;
+                        break;
+                    }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -2532,6 +2552,7 @@ impl Connection {
             block_input: self.block_input,
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
+            informatech_verifiee: self.informatech_fenetre.as_ref().map(|f| f.verifiee),
         });
         if self.can_sub_clipboard_service() {
             self.informatech_avis_presse_papiers_cm();
@@ -2748,7 +2769,7 @@ impl Connection {
     /// request window (R3, R20). True keeps the connection. Every refusal here shows nothing on the PC.
     #[cfg(windows)]
     async fn informatech_apres_mot_de_passe(&mut self) -> bool {
-        use crate::informatech_acces::{entree, service, Entree, Place, Refus};
+        use crate::informatech_acces::{entree, identifiant_affiche, nom_affiche, service, Entree, Place, Refus};
         use crate::informatech_journal::{essai, nouvel_id, Mode};
         // R4: taken BEFORE the 5 s server call. « Busy » is never counted in the pauses.
         let Some(place) = Place::prendre(self.inner.id()) else {
@@ -2787,7 +2808,9 @@ impl Connection {
                     return false;
                 }
                 self.try_start_cm_ipc();
-                self.try_start_cm(self.lr.my_id.clone(), self.lr.my_name.clone(), self.authorized);
+                // R3: what the viewer declares is shown filtered, never as it came.
+                let (id, nom) = (identifiant_affiche(&self.lr.my_id), nom_affiche(&self.lr.my_name));
+                self.try_start_cm(id, nom, self.authorized);
                 true
             }
             Entree::Fenetre { technicien } => {
@@ -2802,6 +2825,12 @@ impl Connection {
                     self.send_login_error(INFORMATECH_VERROUILLE).await;
                     return false;
                 }
+                // R20: the window opens in the ACTIVE Windows session only. No pause.
+                if crate::informatech_cm::service::session_active().is_none() {
+                    service::journal("login refused: this service is not in the active Windows session");
+                    self.send_login_error(INFORMATECH_NON_MONTREE).await;
+                    return false;
+                }
                 self.informatech_place = Some(place);
                 self.informatech_jeton = Some(jeton);
                 self.informatech_fenetre = Some(InformatechFenetre {
@@ -2810,10 +2839,14 @@ impl Connection {
                     depuis: Instant::now(),
                     verifiee: technicien.is_some(),
                 });
-                // R2: the connection manager starts only now. TODO lot 2 (R3, R6, R20): the window's own fields
-                // (verified or not, the server's name, the declared name and id) and the checked pipe.
+                // R2: the connection manager starts only now, checked (R6, R20: informatech_cm).
+                // R3: verified = the server's name only, no id line; not verified = the declared name and id, filtered.
+                let (id, nom) = match technicien {
+                    Some(t) => (String::new(), t),
+                    None => (identifiant_affiche(&self.lr.my_id), nom_affiche(&self.lr.my_name)),
+                };
                 self.try_start_cm_ipc();
-                self.try_start_cm(self.lr.my_id.clone(), self.lr.my_name.clone(), false);
+                self.try_start_cm(id, nom, false);
                 true
             }
         }
@@ -2860,18 +2893,37 @@ impl Connection {
     }
 
     /// InformaTech C1 (R5, I4): an open request window closes without a counted click: its `demande` line, and one
-    /// more refusal for the pauses of the whole PC.
-    async fn informatech_fermer_fenetre(&mut self, reponse: crate::informatech_journal::Reponse) {
+    /// more refusal for the pauses of the whole PC unless `compter` is false (R19, R20: the PC locked or the active
+    /// session changed under it, or the window could not be shown).
+    async fn informatech_fermer_fenetre(&mut self, reponse: crate::informatech_journal::Reponse, compter: bool) {
         let Some(f) = self.informatech_fenetre.take() else {
             return;
         };
         #[cfg(windows)]
         {
             crate::informatech_journal::demande(&f.id, f.montree_s, reponse, f.verifiee);
-            let _ = tokio::task::spawn_blocking(crate::informatech_acces::service::compter_refus).await;
+            if compter {
+                let _ = tokio::task::spawn_blocking(crate::informatech_acces::service::compter_refus).await;
+            }
         }
         #[cfg(not(windows))]
-        let _ = (f, reponse);
+        let _ = (f, reponse, compter);
+    }
+
+    /// InformaTech C1 (R19, R20): checked every second while this connection's window is open. Some(text) = close
+    /// it, refused, no pause: the PC got locked or the active session changed. Our `--cm` gone: InformatechCmPerdu.
+    fn informatech_fenetre_a_fermer(&self) -> Option<&'static str> {
+        self.informatech_fenetre.as_ref()?;
+        #[cfg(windows)]
+        {
+            if crate::platform::is_locked() {
+                return Some(INFORMATECH_VERROUILLE);
+            }
+            if crate::informatech_cm::service::session_active().is_none() {
+                return Some(INFORMATECH_SESSION_CHANGEE);
+            }
+        }
+        None
     }
 
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
@@ -3159,6 +3211,20 @@ impl Connection {
             tokio::spawn(async move {
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
+                // InformaTech C1 (R6, R20): only the checked `--cm`; when its pipe goes, the connection is told.
+                #[cfg(windows)]
+                {
+                    let atteint = Arc::new(AtomicBool::new(false));
+                    let res = start_ipc_informatech(p.rx_to_cm, p.tx_from_cm, atteint.clone()).await;
+                    match res {
+                        Err(err) if err.to_string() == "expected" => {}
+                        res => {
+                            log::warn!("informatech: ipc to connection manager exit: {res:?}");
+                            allow_err!(tx_from_cm_clone.send(Data::InformatechCmPerdu(atteint.load(Ordering::SeqCst))));
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
                 if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
                     log::warn!("ipc to connection manager exit: {}", err);
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
@@ -5498,7 +5564,7 @@ impl Connection {
         // InformaTech C1 (R5, I4): the viewer left, the manager died, or the login timed out with the window open: a
         // window that led nowhere, written and counted like no answer.
         if self.informatech_fenetre.is_some() {
-            self.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse).await;
+            self.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse, true).await;
         }
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
@@ -6572,8 +6638,9 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
+#[cfg_attr(windows, allow(dead_code))]
 async fn start_ipc(
-    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
+    rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
 ) -> ResultType<()> {
     use hbb_common::anyhow::anyhow;
@@ -6636,7 +6703,34 @@ async fn start_ipc(
         bail!("Failed to connect to connection manager");
     }
 
-    let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    let stream = stream.ok_or(anyhow!("none stream"))?;
+    pont_ipc(stream, rx_to_cm, tx_from_cm).await
+}
+
+/// InformaTech C1 (R6, R20): the `--cm` of the active session that this service started, its pipe checked before
+/// anything from it is read (informatech_cm). `atteint` is set once it is reached. No fallback to upstream's join.
+#[cfg(windows)]
+async fn start_ipc_informatech(
+    rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
+    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+    atteint: Arc<AtomicBool>,
+) -> ResultType<()> {
+    // Permanent mode may enter before a session opens: the window waits for one (R8). Click mode never gets here then.
+    while crate::platform::is_prelogin() {
+        sleep(1.).await;
+    }
+    let stream = crate::informatech_cm::service::ouvrir().await?;
+    atteint.store(true, Ordering::SeqCst);
+    pont_ipc(stream, rx_to_cm, tx_from_cm).await
+}
+
+/// Both ways between this connection and its connection manager's pipe (upstream's loop, moved out of start_ipc).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn pont_ipc(
+    mut stream: ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>,
+    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
+    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+) -> ResultType<()> {
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -8439,5 +8533,48 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+
+    /// InformaTech C1 R3, R6, R20 (tests 4, 5, 30): the window's `--cm` is only the one the service started in the
+    /// active session, its pipe checked before anything is read; the window carries verified or not, and the
+    /// declared name and id only filtered and only when not verified; it closes, without a pause, on a lock or a
+    /// change of session.
+    #[test]
+    fn informatech_c1_r3_r6_r20_the_checked_window() {
+        let tout = include_str!("connection.rs");
+        let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
+        let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
+        // R6, R20: on Windows only the checked start; upstream's join of any `_cm` pipe is never compiled there.
+        let lancement = place("fn try_start_cm_ipc(&mut self) {");
+        let corps = &src[lancement..lancement + src[lancement..].find("\n    }\n").expect("end")];
+        let verifie = corps.find("start_ipc_informatech(p.rx_to_cm, p.tx_from_cm, atteint.clone())").expect("checked start");
+        let amont = corps.find("#[cfg(not(windows))]\n                if let Err(err) = start_ipc(").expect("upstream off Windows only");
+        assert!(verifie < amont);
+        assert!(corps.contains("Data::InformatechCmPerdu(atteint.load(Ordering::SeqCst))"));
+        let debut = place("async fn start_ipc_informatech(");
+        let fin = debut + src[debut..].find("\n}\n").expect("end");
+        let fonction = &src[debut..fin];
+        assert!(fonction.contains("crate::informatech_cm::service::ouvrir().await?"));
+        assert!(!fonction.contains("ipc::connect("), "no unchecked pipe");
+        assert!(fonction.find("ouvrir()").unwrap() < fonction.find("atteint.store(true").unwrap());
+        // A lost pipe closes the window: counted only if it had been shown.
+        let perdu = place("ipc::Data::InformatechCmPerdu(montree) => {");
+        assert!(src[perdu..perdu + 500].contains("Reponse::SansReponse, montree).await;"));
+        // R3: verified = the server's name, no id; not verified = both filtered; permanent filtered too.
+        assert!(src.contains("Some(t) => (String::new(), t),"));
+        assert!(src.contains("None => (identifiant_affiche(&self.lr.my_id), nom_affiche(&self.lr.my_name)),"));
+        assert!(src.contains("let (id, nom) = (identifiant_affiche(&self.lr.my_id), nom_affiche(&self.lr.my_name));"));
+        assert!(!src.contains("self.try_start_cm(self.lr.my_id.clone(), self.lr.my_name.clone()"));
+        assert!(src.contains("informatech_verifiee: self.informatech_fenetre.as_ref().map(|f| f.verifiee),"));
+        // R20 at the login, before the window is set; R19, R20 every second while it is open, no pause.
+        let actif = place("if crate::informatech_cm::service::session_active().is_none() {\n                    service::journal(");
+        assert!(actif < place("self.informatech_fenetre = Some(InformatechFenetre {"));
+        let minuterie = place("if let Some(texte) = conn.informatech_fenetre_a_fermer() {");
+        assert!(src[minuterie..minuterie + 300].contains("Reponse::SansReponse, false).await;"));
+        // Window side: the presentation goes out before the task reads or sends anything.
+        let cm = include_str!("../ui_cm_interface.rs");
+        let presente = cm.find("if let Some(p) = crate::informatech_cm::presentation() {").expect("presentation");
+        let tache = cm.find("IpcTaskRunner::<T>::ipc_task(conn, cm).await;").expect("task");
+        assert!(presente < tache);
     }
 }

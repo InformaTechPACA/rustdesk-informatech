@@ -20,6 +20,10 @@ mod informatech_acces;
 /// InformaTech (S-098b): the service publishes whether the technician can copy from this PC's clipboard, for the
 /// client's Hub pill. Compiled everywhere (its rule is tested on any host); it only writes in the Windows service.
 mod informatech_presse_papiers;
+/// InformaTech (C1, R6, R20): the request window only in a `--cm` the service started, in the active session; its
+/// pipe checked before anything is read. Compiled everywhere (its checks are tested on any host).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod informatech_cm;
 #[cfg(not(any(target_os = "ios")))]
 /// cbindgen:ignore
 mod server;

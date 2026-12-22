@@ -320,6 +320,9 @@ impl Handler {
                     Some(Data::ClipboardFile(ClipboardFile::MonitorReady)) => {
                         // ClipboardFile::MonitorReady is the first message sent by cm.
                     }
+                    Some(Data::InformatechCm { .. }) => {
+                        // InformaTech C1 (R6): a `--cm` started by the service introduces itself first on every pipe.
+                    }
                     _ => {
                         bail!("failed to get clipboard data from cm");
                     }
