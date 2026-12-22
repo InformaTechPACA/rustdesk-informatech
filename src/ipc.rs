@@ -1080,15 +1080,10 @@ async fn handle(data: Data, stream: &mut Connection) {
         }
         #[cfg(feature = "flutter")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        Data::SwitchSidesRequest(id) => {
-            let uuid = uuid::Uuid::new_v4();
-            crate::server::insert_switch_sides_uuid(id, uuid.clone());
-            crate::hbbs_http::sync::register_switch_grant(uuid.to_string());
-            allow_err!(
-                stream
-                    .send(&Data::SwitchSidesRequest(uuid.to_string()))
-                    .await
-            );
+        Data::SwitchSidesRequest(_id) => {
+            // InformaTech C1 (R13, Scylla A.3): no uuid is granted, so no switch can ever be claimed on this PC. The
+            // asker gets no answer and gives up.
+            log::warn!("informatech: switch sides uuid refused");
         }
         #[cfg(feature = "flutter")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
