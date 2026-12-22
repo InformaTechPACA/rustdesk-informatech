@@ -209,6 +209,39 @@ pub(crate) fn pendant(r: &Reponse, meme_jeton: bool) -> Suite {
     }
 }
 
+/// I1 (S-123): an idle service asks `/valide` every 5 minutes while the token it holds has had no 200 (a new token,
+/// or the service just started), then every 15 minutes.
+pub(crate) const APPEL_NOUVEAU_JETON_S: u64 = 5 * 60;
+pub(crate) const APPEL_REPOS_S: u64 = 15 * 60;
+
+/// I1: whether the idle service asks now. `confirme`: this token already had a 200. A clock moved back asks at once.
+pub(crate) fn appeler_au_repos(confirme: bool, dernier_appel: Option<u64>, maintenant: u64) -> bool {
+    let pas = if confirme { APPEL_REPOS_S } else { APPEL_NOUVEAU_JETON_S };
+    dernier_appel.map_or(true, |t| maintenant < t || maintenant >= t.saturating_add(pas))
+}
+
+/// I1, S-123: what an answer to an idle call does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuRepos {
+    /// No answer: nothing, asked again at the next turn of the clock.
+    Rien,
+    /// A 200 for this token.
+    Confirmee,
+    /// A 200 with `aRenouveler`: a new password, never while a connection or a request window is open.
+    Renouveler,
+    /// 410: the access is withdrawn with the Hub closed. A new password that is not posted, then the settings erased.
+    Retire,
+}
+
+pub(crate) fn au_repos(r: &Reponse) -> AuRepos {
+    match r {
+        Reponse::Retire => AuRepos::Retire,
+        Reponse::Valide(v) if v.a_renouveler => AuRepos::Renouveler,
+        Reponse::Valide(_) => AuRepos::Confirmee,
+        Reponse::Silence => AuRepos::Rien,
+    }
+}
+
 /// R12. Seconds of a monotonic clock. `derniere`: the last confirmation for this connection, None if none yet.
 pub(crate) fn silence_trop_long(derniere: Option<u64>, debut: u64, maintenant: u64) -> bool {
     maintenant.saturating_sub(derniere.unwrap_or(debut).max(debut)) >= SILENCE_MAX_S
@@ -393,6 +426,21 @@ mod tests {
     }
 
     #[test]
+    fn s123_idle_calls() {
+        let t = 1_766_400_000u64;
+        assert!(appeler_au_repos(false, None, t), "service start or new token: at once");
+        assert!(!appeler_au_repos(false, Some(t), t + APPEL_NOUVEAU_JETON_S - 1));
+        assert!(appeler_au_repos(false, Some(t), t + APPEL_NOUVEAU_JETON_S), "every 5 minutes until a 200");
+        assert!(!appeler_au_repos(true, Some(t), t + APPEL_NOUVEAU_JETON_S), "then every 15 minutes");
+        assert!(appeler_au_repos(true, Some(t), t + APPEL_REPOS_S));
+        assert!(appeler_au_repos(true, Some(t), t - 1), "clock moved back");
+        assert_eq!(au_repos(&Reponse::Retire), AuRepos::Retire);
+        assert_eq!(au_repos(&Reponse::Silence), AuRepos::Rien);
+        assert_eq!(au_repos(&valide(r#"{"fini":false,"couper":false}"#)), AuRepos::Confirmee);
+        assert_eq!(au_repos(&valide(r#"{"fini":false,"couper":false,"aRenouveler":true}"#)), AuRepos::Renouveler);
+    }
+
+    #[test]
     fn r5_pauses() {
         let t = 1_766_400_000u64;
         let mut p = Pauses::default();
@@ -550,6 +598,11 @@ impl Place {
                 Some(Place(conn_id, vie))
             }
         }
+    }
+
+    /// I1: nobody holds it: no connection, no request window, no login in progress.
+    pub(crate) fn libre() -> bool {
+        Self::verrou().is_none()
     }
 
     /// R4: the connection holding the place, only if it is IN (a request window or a login is never taken over).

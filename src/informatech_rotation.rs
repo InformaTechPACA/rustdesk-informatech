@@ -649,6 +649,39 @@ pub fn commande(args: &[String]) -> Result<(), (i32, &'static str)> {
     Ok(())
 }
 
+/// C1 (I1): `/valide` from this plain thread, on a small runtime of its own; any failure is no answer.
+#[cfg(windows)]
+fn demander_bloquant(url: &str, jeton: &str) -> crate::informatech_acces::Reponse {
+    match hbb_common::tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt.block_on(crate::informatech_acces::service::demander(url, jeton)),
+        Err(_) => crate::informatech_acces::Reponse::Silence,
+    }
+}
+
+/// C1 (S-123, test 34): a 410 to an idle call, the access withdrawn with the Hub closed. A new password that is not
+/// posted (the old one, maybe handed out, dies here), then the settings are erased. Only if still idle, and only if
+/// the state still holds the token that got the 410: a Hub writing a new token in those seconds keeps it (I1 b).
+#[cfg(windows)]
+fn retirer_au_repos(jeton: &str, nb_connexions: fn() -> usize) {
+    if nb_connexions() != 0 || !crate::informatech_acces::Place::libre() {
+        return;
+    }
+    if regarder().1.map(|e| e.jeton) != Some(jeton.to_owned()) {
+        journal("410 to an idle call, but the token changed meanwhile: kept");
+        return;
+    }
+    if Reels.appliquer(&nouveau_mot_de_passe()) {
+        journal("access withdrawn (410 while idle): new password, not posted");
+    } else {
+        journal("access withdrawn (410 while idle): the local password could not be changed");
+    }
+    if effacer_fichier().is_err() {
+        journal("cannot clear the state file");
+    } else {
+        journal("access withdrawn (410 while idle): settings erased");
+    }
+}
+
 /// Started once in the `--server` process: rotates at start, then watches connection ends and retries. Publishes the
 /// rotation's state at start and whenever it changes (never every 15 seconds, and its log line goes with it).
 #[cfg(windows)]
@@ -658,6 +691,11 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
         let mut avant = nb_connexions();
         let mut fin_derniere: Option<u64> = None;
         let mut publieur = Publieur::default();
+        // C1 (I1, S-123): the idle calls to `/valide`: the token they were last made for, when, and the token that
+        // last had a 200.
+        let mut jeton_appel: Option<String> = None;
+        let mut dernier_appel: Option<u64> = None;
+        let mut jeton_confirme: Option<String> = None;
         loop {
             let n = nb_connexions();
             let t = maintenant();
@@ -673,7 +711,37 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
                 journal(ligne);
             }
             if let Some(e) = lu {
-                let action = decider(&e, n, fin_derniere, t, demarrage);
+                let mut action = decider(&e, n, fin_derniere, t, demarrage);
+                // C1 (I1, S-123): idle only: no connection, no request window, no login in progress (the connection
+                // asks itself every 15 s, R10).
+                if n == 0 && crate::informatech_acces::Place::libre() {
+                    if jeton_appel.as_deref() != Some(e.jeton.as_str()) {
+                        jeton_appel = Some(e.jeton.clone());
+                        dernier_appel = None;
+                    }
+                    let confirme = jeton_confirme.as_deref() == Some(e.jeton.as_str());
+                    if crate::informatech_acces::appeler_au_repos(confirme, dernier_appel, t) {
+                        dernier_appel = Some(t);
+                        match crate::informatech_acces::au_repos(&demander_bloquant(&e.url, &e.jeton)) {
+                            crate::informatech_acces::AuRepos::Rien => {}
+                            crate::informatech_acces::AuRepos::Confirmee => jeton_confirme = Some(e.jeton.clone()),
+                            crate::informatech_acces::AuRepos::Renouveler => {
+                                jeton_confirme = Some(e.jeton.clone());
+                                // Still idle after the call (up to 5 s): never during a connection or a window.
+                                if nb_connexions() == 0 && crate::informatech_acces::Place::libre() {
+                                    journal("the server asks for a new password (aRenouveler)");
+                                    action = Action::Tourner;
+                                }
+                            }
+                            crate::informatech_acces::AuRepos::Retire => {
+                                retirer_au_repos(&e.jeton, nb_connexions);
+                                demarrage = false;
+                                std::thread::sleep(PAS);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if action != Action::Rien {
                     if action == Action::Tourner {
                         fin_derniere = None;
