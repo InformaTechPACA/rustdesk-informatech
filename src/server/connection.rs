@@ -423,6 +423,9 @@ pub struct Connection {
     #[cfg(windows)]
     portable: PortableState,
     from_switch: bool,
+    /// InformaTech C1 (R17): what the last check before `authorized` counts for THIS connection: its log id and how
+    /// it is let in (a counted click, or the standing agreement). None = nothing lets it in.
+    informatech_entree: Option<(String, crate::informatech_journal::Mode)>,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -630,6 +633,7 @@ impl Connection {
             #[cfg(windows)]
             portable: Default::default(),
             from_switch: false,
+            informatech_entree: None,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -753,6 +757,8 @@ impl Connection {
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            // InformaTech C1: the click is counted here for now; R6, R14 and R18 narrow it next.
+                            conn.informatech_entree = Some((crate::informatech_journal::nouvel_id(), crate::informatech_journal::Mode::Clic));
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
@@ -1859,6 +1865,14 @@ impl Connection {
         if self.authorized {
             return true;
         }
+        // InformaTech C1 (R17, Argos): the one door. Every way in reaches `authorized = true` below through here, and
+        // nothing passes without a click counted or the standing agreement for THIS connection, whatever branch led
+        // here (a password alone, a recent session, switch sides). Refused and closed, before 2FA or anything else.
+        if self.informatech_entree.is_none() {
+            log::warn!("informatech: a way in without a counted click or agreement, refused");
+            self.send_login_error("Connection not allowed").await;
+            return false;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -1930,15 +1944,20 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
-        // InformaTech (S-076 C): every authorized connection is noted on the PC itself, whoever opened it.
+        // InformaTech (S-076 C): every authorized connection is noted on the PC itself, whoever opened it. C1 (I4): with
+        // the id its request window used, and how the door above let it in.
         #[cfg(windows)]
-        crate::informatech_journal::debut(
-            self.inner.id(),
-            auth_conn_type.as_str(),
-            &self.lr.my_id,
-            &self.lr.my_name,
-            &self.ip,
-        );
+        if let Some((id, mode)) = self.informatech_entree.as_ref() {
+            crate::informatech_journal::debut(
+                self.inner.id(),
+                id,
+                *mode,
+                auth_conn_type.as_str(),
+                &self.lr.my_id,
+                &self.lr.my_name,
+                &self.ip,
+            );
+        }
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
