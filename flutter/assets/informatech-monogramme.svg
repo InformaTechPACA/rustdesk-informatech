@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 464 362"><!-- InformaTech monogram, from Gon's c1-visible/fichiers (Jax dbb9c0f2): InformaTech's own mark, kept in its colours --><defs><linearGradient id="irise-mono" x1="0" y1="0" x2="464" y2="362" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#6FF3D6"/><stop offset=".35" stop-color="#4CC9F0"/><stop offset=".7" stop-color="#8B7CF6"/><stop offset="1" stop-color="#E7A6FF"/></linearGradient></defs><g transform="translate(6 6)">
+          <g fill="url(#irise-mono)">
+            <path d="M9 0 H51 V27 H9 Z" />
+            <path d="M0 30 H60 V80 C60 94 52 104 48 110 H12 C8 104 0 94 0 80 Z" />
+          </g>
+          <path d="M30 106 V332 H126 V18 H434 V108 H338 V332 H242 V90" fill="none" stroke="url(#irise-mono)" stroke-width="46" />
+        </g>
+      </svg>

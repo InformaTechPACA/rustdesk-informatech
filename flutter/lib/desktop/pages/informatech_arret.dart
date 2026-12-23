@@ -8,17 +8,22 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
+import 'package:window_size/window_size.dart' as window_size;
 
 import '../../common/informatech_identifiant.dart';
 import '../../models/platform_model.dart';
 
 part 'informatech_demande.dart';
+part 'informatech_pilule.dart';
 
 /// The tray starts the window with this argument first.
 const String kInformatechArgArret = '--informatech-arret';

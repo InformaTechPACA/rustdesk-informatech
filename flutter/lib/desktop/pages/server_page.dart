@@ -148,7 +148,8 @@ class ConnectionManagerState extends State<ConnectionManager>
               gFFI.chatModel.showChatPage(MessageKey(client.peerId, client.id));
             });
           }
-          windowManager.setTitle(getWindowNameWithId(client.peerId));
+          // InformaTech C1 (P4, SPEC §3): the tray finds this window by its own title, never the peer's.
+          windowManager.setTitle(kInformatechTitreConnecte);
           gFFI.cmFileModel.updateCurrentClientId(client.id);
         }
       }
@@ -209,6 +210,22 @@ class ConnectionManagerState extends State<ConnectionManager>
           if (demande != null) serverModel.informatechAccepter(demande);
         },
         surFinRefus: serverModel.informatechFinRefus,
+      );
+    }
+
+    // InformaTech C1 (P4, SPEC §2): then the pill instead of upstream's cards, until the connection ends.
+    final connexion = serverModel.informatechConnexion;
+    if (connexion != null) {
+      final nonVerifiee = serverModel.informatechNonVerifiee;
+      return InformatechPilule(
+        key: const ValueKey('informatech-pilule'),
+        verifiee: nonVerifiee ? false : connexion.informatechVerifiee,
+        // The server's name on a verified click only; a standing agreement's login has only the declared one.
+        nom: connexion.informatechVerifiee == true ? connexion.name : '',
+        depuis: serverModel.informatechDepuis(connexion),
+        pressePapiers: serverModel.clients
+            .any((c) => c.authorized && !c.disconnected && c.informatechPressePapiersClient),
+        surTerminer: () => serverModel.closeAll(),
       );
     }
 

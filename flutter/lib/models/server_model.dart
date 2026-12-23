@@ -58,13 +58,28 @@ class ServerModel with ChangeNotifier {
   Client? get informatechDemande =>
       _clients.firstWhereOrNull((c) => c.informatechVerifiee != null && !c.authorized && !c.disconnected);
 
-  /// The `--cm` shows a window of Gon's instead of upstream's card: upstream must not size, hide or close it.
-  bool get informatechFenetre => informatechRefus != null || informatechDemande != null;
+  /// InformaTech C1 (P4, SPEC §2): the connection the connected window (« Pilule ») is for, if any. Every connection
+  /// let in on Windows is a C1 one (a click on the request window, or a standing agreement); the engine lets one in
+  /// at a time.
+  Client? get informatechConnexion => _clients.firstWhereOrNull((c) => c.authorized && !c.disconnected);
 
-  /// « Accepter »: upstream's answer, then upstream's card in its own place (P4 §2 « Pilule » replaces it).
+  /// SPEC §2 and Styx: one connection in on the NOT verified window and these words win, never « InformaTech ».
+  bool get informatechNonVerifiee =>
+      _clients.any((c) => c.authorized && !c.disconnected && c.informatechVerifiee == false);
+
+  /// When each connection came in, for « depuis {n} min »: kept by id across upstream's rebuilds of the list.
+  final Map<int, DateTime> _informatechDepuis = {};
+  DateTime informatechDepuis(Client client) => _informatechDepuis.putIfAbsent(client.id, DateTime.now);
+
+  /// The `--cm` shows a window of Gon's instead of upstream's card: upstream must not size, hide, minimize or close it.
+  bool get informatechFenetre =>
+      informatechRefus != null || informatechDemande != null || informatechConnexion != null;
+
+  /// « Accepter »: upstream's answer; the window then becomes the pill (server_page.dart), which sizes and places
+  /// itself.
   void informatechAccepter(Client client) {
+    _informatechDepuis[client.id] = DateTime.now();
     sendLoginResponse(client, true);
-    windowManager.setSizeAlignment(kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
   }
 
   /// « Refuser », Esc or the cross: upstream's answer (the engine logs it and closes the connection), and the refusal
@@ -621,7 +636,8 @@ class ServerModel with ChangeNotifier {
       if (!hideCm) windowOnTop(null);
     });
     // Only do the hidden task when on Desktop.
-    if (client.authorized && isDesktop) {
+    // InformaTech C1 (P4, SPEC §2): never the pill, which is never minimized.
+    if (client.authorized && isDesktop && !informatechFenetre) {
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
         if (!hideCm) windowManager.minimize();
         cmHiddenTimer = null;
@@ -754,6 +770,11 @@ class ServerModel with ChangeNotifier {
       }
       if (desktopType == DesktopType.cm && _clients.isEmpty && informatechRefus == null) {
         hideCmWindow();
+      }
+      // InformaTech C1 (P4, SPEC §2): a connection that ended with an unread chat or a file sent stays as upstream's
+      // card (the engine's `Disconnected`): upstream's size and corner back once the pill is gone.
+      if (desktopType == DesktopType.cm && !close && _clients.isNotEmpty && !informatechFenetre) {
+        windowManager.setSizeAlignment(kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
       }
       if (isAndroid) androidUpdatekeepScreenOn();
       notifyListeners();

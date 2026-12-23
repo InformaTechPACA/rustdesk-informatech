@@ -8,7 +8,7 @@
 
 part of 'informatech_arret.dart';
 
-/// Styx's {tel}: a constant of the fork's build, the number of the public site (informatech-paca.fr). No-break spaces:
+/// Styx's {tel}: a constant of the fork's build, the number of the Hub's Assistance page (Yoda 23/12). No-break spaces:
 /// it never splits across two lines (Gon's boards).
 const String kInformatechTel = '06\u00A080\u00A051\u00A033\u00A042';
 
