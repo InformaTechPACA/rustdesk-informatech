@@ -9,7 +9,8 @@
 //!   itself: this PC forgets its token, so nothing is rotated or posted for it and every login is refused (I1);
 //! - (b) every incoming connection is closed, (c) and closed again if one came back in between (S-087);
 //! - the window gets its answer here: `coupe` or `non-coupe`, from what is true on this PC only (conditions 3, 8);
-//!   the window's own side adds `sans-reponse` when its wait runs out, which the service never says;
+//!   the window's own side adds `sans-reponse` when its wait runs out or its pipe breaks after the request left,
+//!   which the service never says;
 //! - (d) the cut is kept (its own file, memory if the disk refuses), and published for the Hub only when the answer
 //!   is `coupe` (condition 9, option A): nothing here ever says « cut » of an access this PC did not cut;
 //! - (e) `POST /v1/acces/retirer { jeton }`, sent again every 5 minutes and at each start until a 2xx or a 410, and
@@ -51,8 +52,9 @@ pub enum CoupeFaite {
     /// « L'accès n'a pas pu être coupé. Appelez InformaTech au {tel}. »
     NonCoupe,
     /// « Coupure non confirmée » (Styx, Yoda 23/12). Never an answer of the service, which keeps the two words above:
-    /// the window's side alone sets it (ipc.rs `informatech_couper_acces`), when its 15 s wait runs out after the
-    /// request left. The cut may be done, still running or failed: the service ends it whatever the pipe does.
+    /// the window's side alone sets it (ipc.rs `informatech_couper_acces`), when its 15 s wait runs out or its pipe
+    /// breaks after the request left. The cut may be done, still running or failed: the service ends it whatever the
+    /// pipe does.
     /// Where the outcome reads afterwards (Scylla's condition 2): the service publishes a cut in the stop's key
     /// (`coupure`, `coupureAcces`, `coupureEtat`) only when it computed `coupe`; those values there for this access
     /// mean « cut on this PC ». Not there: the cut did not go through, or this PC held no token, in which case
@@ -133,10 +135,14 @@ pub(crate) fn mot_de_passe_persiste(applique: bool, memoire_avant: &Stockage, me
 /// Condition 10: one reference per cut, 16 lower-case hex digits from the OS generator. The server takes exactly that
 /// shape as a per-machine dedupe key and answers 400 to a whole opening for anything else (condition 13).
 pub(crate) fn nouvelle_reference() -> String {
+    use std::fmt::Write;
     use hbb_common::rand::{rngs::OsRng, RngCore};
     let mut b = [0u8; 8];
     OsRng.fill_bytes(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    b.iter().fold(String::with_capacity(16), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
 }
 
 pub(crate) fn reference_valide(r: &str) -> bool {
@@ -686,16 +692,18 @@ mod tests {
         // The words the window reads, and the key it asks with. Three words, each its own (Yoda 23/12).
         assert_eq!([CoupeFaite::Coupe.mot(), CoupeFaite::NonCoupe.mot(), CoupeFaite::SansReponse.mot()], ["coupe", "non-coupe", "sans-reponse"]);
         assert!(CoupeFaite::SansReponse != CoupeFaite::Coupe && CoupeFaite::SansReponse != CoupeFaite::NonCoupe);
-        // « sans-reponse » is the window's side alone, and only once the request left and its wait ran out: no service
-        // and a pipe error before, at or after the send all stay « not cut ».
+        // « sans-reponse » is the window's side alone, and only once the request left: its wait ran out, or the pipe
+        // broke after the send (the outcome is unknown, Scylla's re-check of 93d73cf8). No service and a pipe error
+        // before or at the send stay « not cut »: nothing left this window.
         let pas_de_service = client.find("let Ok(mut c) = connect(1_000, \"\").await else {\n        return CoupeFaite::NonCoupe;").expect("no service");
         let envoi = client.find("if c.send(&Data::InformatechCouper).await.is_err() {\n        return CoupeFaite::NonCoupe;").expect("send");
         let attente = client.find("match c.next_timeout2(reste.as_millis().max(1) as u64).await {").expect("wait");
-        let casse = client.find("Some(Err(_)) => return CoupeFaite::NonCoupe,").expect("pipe error");
+        let casse = client.find("Some(Err(_)) => break,").expect("pipe error after the send");
+        assert_eq!(client.matches("return CoupeFaite::NonCoupe").count(), 2, "no service, send refused: nothing after the send");
         let ecoule = client.find("None => break,").expect("wait over");
         let sans = client.find("CoupeFaite::SansReponse").expect("third word");
         assert!(pas_de_service < envoi && envoi < attente && attente < casse && casse < ecoule && ecoule < sans, "{client}");
-        assert!(client.trim_end().ends_with("    }\n    CoupeFaite::SansReponse"), "the wait running out is the one way to it");
+        assert!(client.trim_end().ends_with("    }\n    CoupeFaite::SansReponse"), "leaving the wait loop is the one way to it");
         assert_eq!(client.matches("SansReponse").count(), 1);
         // The service keeps two words: its rule never gives the third, its handler falls back on « not cut », and
         // nothing of the service's side names the third.

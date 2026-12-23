@@ -430,7 +430,8 @@ pub enum Data {
     #[cfg(windows)]
     InformatechCouper,
     /// InformaTech C1 (P4): the service's answer to `InformatechCouper`, what the window then says. The service
-    /// sends `Coupe` or `NonCoupe` only; `SansReponse` is the window's own, when this answer does not come in time.
+    /// sends `Coupe` or `NonCoupe` only; `SansReponse` is the window's own, when this answer does not come (the wait
+    /// ran out, or the pipe broke after the request left).
     #[cfg(windows)]
     InformatechCoupeFaite(crate::informatech_coupure::CoupeFaite),
     /// InformaTech C1 (P4): the tray asks with None; the service answers Some(the last full day of the standing
@@ -1722,8 +1723,9 @@ pub async fn informatech_arreter_permanent() -> crate::informatech_acces::ArretF
 }
 
 /// InformaTech C1 (P4): the stop window asks the service to cut the access, and waits for what to say. No service, or
-/// a pipe error before, at or after the send: « not cut ». The request left and the 15 s wait ran out: « sans
-/// réponse » (Yoda 23/12), the one answer the service never gives: the cut may be done, still running or failed.
+/// a pipe error before or at the send: « not cut », nothing left this window. The request left and then the pipe
+/// broke or the 15 s wait ran out: « sans réponse » (Yoda 23/12; the pipe error, Scylla's re-check of 93d73cf8), the
+/// one answer the service never gives: the cut may be done, still running or failed.
 /// Closing the window, or this wait ending, cancels nothing: the service runs the cut in `spawn_blocking` and ends
 /// it whatever this pipe does (informatech_coupure.rs, test `the_cut_ends_whatever_the_pipe_does`).
 #[cfg(windows)]
@@ -1743,8 +1745,8 @@ pub async fn informatech_couper_acces() -> crate::informatech_coupure::CoupeFait
             Some(Ok(Some(Data::InformatechCoupeFaite(fait)))) => return fait,
             // Anything else the service sends on this pipe is not the answer.
             Some(Ok(_)) => continue,
-            // The pipe broke: not the wait running out.
-            Some(Err(_)) => return CoupeFaite::NonCoupe,
+            // The pipe broke after the request left: the outcome is unknown, like the wait running out (Scylla).
+            Some(Err(_)) => break,
             None => break,
         }
     }
