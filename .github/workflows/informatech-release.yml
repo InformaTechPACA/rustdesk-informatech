@@ -316,7 +316,7 @@ jobs:
           body: |
             OPMD ${{ env.OPMD_VERSION }} (InformaTech Assistance), Windows x64.
             Based on RustDesk ${{ env.VERSION }} (https://github.com/rustdesk/rustdesk), AGPL-3.0; full source in this repository.
-            Hides the tray icon and the connection window on the controlled computer.
+            Shows its tray icon and its connection window on the controlled computer: nothing is hidden.
             SHA-256 checksums are in the build job summary.
           files: |
             ./SignOutput/OPMD-*.exe
