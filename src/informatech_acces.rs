@@ -147,6 +147,16 @@ pub(crate) fn accord_appris(r: &Reponse) -> Option<Option<SansClic>> {
     }
 }
 
+/// P4 (Scylla fd1c7ffa, note 1): an answer to a call that started before the last stop was delivered (or carried by
+/// a new opening) says nothing about the agreement now: it would show the date and « Arrêter » again until the next
+/// answer. `generation_appel`: the count of such stops when the call started; `generation`: the count now.
+pub(crate) fn accord_a_retenir(r: &Reponse, generation_appel: u64, generation: u64) -> Option<Option<SansClic>> {
+    if generation_appel != generation {
+        return None;
+    }
+    accord_appris(r)
+}
+
 /// P4, tray (SPEC §3, Styx): the date in « Accès permanent jusqu'au {date} », only while R9 would let a login in
 /// without a click on the PC's clock and no local stop waits. The last full day: `endsAt` is midnight at the start
 /// of the day after (Styx, Franky: `endsAt` − 1 ms), dd/mm/yyyy on the PC's time zone.
@@ -489,6 +499,19 @@ mod tests {
         assert_eq!(accord_appris(&v(false, true, Some(a.clone()))), Some(None), "couper");
         assert_eq!(accord_appris(&Reponse::Retire), Some(None));
         assert_eq!(accord_appris(&Reponse::Silence), None, "no answer keeps the last one");
+        // Scylla fd1c7ffa note 1: a call that started before a delivered stop teaches nothing.
+        assert_eq!(accord_a_retenir(&v(false, false, Some(a.clone())), 3, 3), Some(Some(a.clone())));
+        assert_eq!(accord_a_retenir(&v(false, false, Some(a.clone())), 2, 3), None, "a stop came during the call");
+        assert_eq!(accord_a_retenir(&Reponse::Retire, 2, 3), None);
+        // The call takes the count before it goes out, and the stop raises it before it clears the date. rfind: the
+        // definitions come after this test module, which quotes them.
+        let src = include_str!("informatech_acces.rs").replace("\r\n", "\n");
+        let d = src.rfind("pub(crate) async fn demander(url: &str, jeton: &str) -> Reponse {").unwrap();
+        let corps = &src[d..d + src[d..].find("\n    }\n").unwrap()];
+        assert!(corps.find("let generation = generation_accord();").unwrap() < corps.find(".send()").unwrap());
+        assert!(corps.contains("retenir_accord(&r, generation);"));
+        let e = src.rfind("pub(crate) fn effacer_arret(a: &ArretLocal) {").unwrap();
+        assert!(src[e..e + 600].contains("connu.0 = connu.0.wrapping_add(1);"));
 
         let fin = instant_ms("2027-03-10T23:00:00.000Z").unwrap();
         let jour = |ms: i64| {
@@ -954,21 +977,33 @@ pub(crate) mod service {
     const CLE_SANS_CLIC: &str = r"SOFTWARE\InformaTech\OPMD-sans-clic";
 
     /// I2, P4: the last agreement the server gave this service (memory only for now; the file part of I2 needs one
-    /// lock with the stop's read-modify-write first). None = no answer since the start.
-    static ACCORD: std::sync::Mutex<Option<SansClic>> = std::sync::Mutex::new(None);
+    /// lock with the stop's read-modify-write first), with the count of stops delivered or carried since the start
+    /// (Scylla fd1c7ffa, note 1). None = no answer since the start, or a stop since the last one.
+    static ACCORD: std::sync::Mutex<(u64, Option<SansClic>)> = std::sync::Mutex::new((0, None));
 
-    /// I2: after every answer to /valide (login, during a connection, idle, service start).
-    pub(crate) fn retenir_accord(r: &Reponse) {
-        if let Some(appris) = accord_appris(r) {
-            *ACCORD.lock().unwrap_or_else(|e| e.into_inner()) = appris;
+    fn accord() -> std::sync::MutexGuard<'static, (u64, Option<SansClic>)> {
+        ACCORD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// I2: taken when a /valide call starts, given back to `retenir_accord` with its answer.
+    pub(crate) fn generation_accord() -> u64 {
+        accord().0
+    }
+
+    /// I2: after every answer to /valide (login, during a connection, idle, service start), unless a stop was
+    /// delivered or carried while that call was out.
+    pub(crate) fn retenir_accord(r: &Reponse, generation_appel: u64) {
+        let mut a = accord();
+        if let Some(appris) = accord_a_retenir(r, generation_appel, a.0) {
+            a.1 = appris;
         }
     }
 
     /// P4: the tray's « Accès permanent jusqu'au {date} » and its « Arrêter l'accès permanent ». The stop file is read
     /// each time (R9: anything unreadable = a stop waits = nothing to show).
     pub(crate) fn date_permanent_ici() -> Option<String> {
-        let accord = ACCORD.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        date_permanent(accord.as_ref(), arret_local_en_attente(), maintenant_ms())
+        let connu = accord().1.clone();
+        date_permanent(connu.as_ref(), arret_local_en_attente(), maintenant_ms())
     }
 
     pub(crate) fn maintenant_s() -> u64 {
@@ -987,6 +1022,7 @@ pub(crate) mod service {
     /// I1, R16: the rotation's client rules (https only, certificates checked against Windows' store, no redirect,
     /// never the insecure fallback), 5 s for the whole call, the answer read up to 8 KB. Always `visible: true`.
     pub(crate) async fn demander(url: &str, jeton: &str) -> Reponse {
+        let generation = generation_accord();
         let Ok(client) = reqwest::Client::builder()
             .timeout(Duration::from_secs(DELAI_VALIDE_S))
             .redirect(reqwest::redirect::Policy::none())
@@ -1015,7 +1051,7 @@ pub(crate) mod service {
             }
         }
         let r = lire_reponse(Some(statut), &lu);
-        retenir_accord(&r);
+        retenir_accord(&r, generation);
         r
     }
 
@@ -1187,8 +1223,12 @@ pub(crate) mod service {
     /// I3: the stop is removed from the file only if it is still this one, then « nothing waiting » is published.
     pub(crate) fn effacer_arret(a: &ArretLocal) {
         // Called only once the stop was delivered (204) or a new opening carried it: either way the agreement is
-        // over, so the tray stops showing it now, not at the next /valide.
-        *ACCORD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // over, so the tray stops showing it now, not at the next /valide; a call already out is ignored.
+        {
+            let mut connu = accord();
+            connu.0 = connu.0.wrapping_add(1);
+            connu.1 = None;
+        }
         let Some(lu) = lire_sans_clic() else {
             journal("the local stop could not be removed: file not trusted");
             return;
