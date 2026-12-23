@@ -3887,6 +3887,28 @@ mod tests {
         }
     }
 
+    /// InformaTech C1 I2b (Scylla 23/12): the exe carries our version in PrivateBuild, from the build's OPMD_VERSION
+    /// (digits only), and the release workflow refuses a tag whose exe says otherwise.
+    #[test]
+    fn informatech_c1_i2b_private_build_is_our_version() {
+        let rc = include_str!("../flutter/windows/runner/Runner.rc").replace("\r\n", "\n");
+        assert!(rc.contains("#ifdef INFORMATECH_VERSION\n"));
+        let champ = rc.find("VALUE \"PrivateBuild\", INFORMATECH_VERSION \"\\0\"").expect("PrivateBuild");
+        assert!(rc.find("#ifdef INFORMATECH_VERSION").unwrap() < champ && champ < rc.find("BLOCK \"VarFileInfo\"").unwrap());
+        assert_eq!(rc.matches("PrivateBuild").count(), 1);
+        let cmake = include_str!("../flutter/windows/runner/CMakeLists.txt").replace("\r\n", "\n");
+        assert!(cmake.contains(r#"if(DEFINED ENV{OPMD_VERSION} AND "$ENV{OPMD_VERSION}" MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")"#));
+        assert!(cmake.contains(r#"target_compile_definitions(${BINARY_NAME} PRIVATE "INFORMATECH_VERSION=\"$ENV{OPMD_VERSION}\"")"#));
+        let flux = include_str!("../.github/workflows/informatech-release.yml").replace("\r\n", "\n");
+        let etape = flux.find("- name: OPMD PrivateBuild is the tag's version (C1 I2b)").expect("release step");
+        assert!(flux[etape..etape + 900].contains("(Get-Item ./rustdesk/rustdesk.exe).VersionInfo.PrivateBuild"));
+        assert!(flux[etape..etape + 900].contains("if ($lu -ne $env:OPMD_VERSION) {"));
+        // After the build, before anything is packed or published.
+        assert!(flux.find("- name: Build rustdesk").unwrap() < etape);
+        assert!(etape < flux.find("- name: Build self-extracted executable").unwrap());
+        assert!(etape < flux.find("- name: Publish Release").unwrap());
+    }
+
     #[test]
     fn informatech_s078_password_never_on_the_command_line() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
