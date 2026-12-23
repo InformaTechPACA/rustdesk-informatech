@@ -5,6 +5,11 @@
 // D-243); words: Styx (Leia/revues/20261220-c1-textes-client.md §1, and « for Sanji » 1). Nothing here may change
 // without them. The answer comes from the service (`informatech-arreter-permanent`, src/flutter_ffi.rs): the window
 // says « arrêté » only when the stop is on disk.
+//
+// « Couper l'accès » when the stop could not be written (Scylla notes/20261223-c1-p4-couper-acces-decision.md, option
+// A): the engine's cut (`informatech-couper-acces`, Zoro's Rust). Words: Styx 23/12; look: Gon 23/12 (board 5 reused,
+// no new board); Yoda's ruling 23/12: « Fermer » stays usable while the cut runs (closing does not cancel it), both
+// buttons again after a failure, no answer in 15 s is its own case.
 
 import 'dart:async';
 import 'dart:io';
@@ -67,6 +72,17 @@ class _Textes {
   static const nonEcritCorps =
       'InformaTech pourrait encore se connecter à cet ordinateur sans votre clic. Pour l’empêcher, coupez l’accès à distance.';
   static const fermer = 'Fermer';
+  static const couper = 'Couper l’accès';
+  static const coupure = 'Coupure…';
+  // Styx 23/12: « coupé » is the PC step only, never « retiré chez InformaTech » (the server step may still wait).
+  static const coupe = 'Accès à distance coupé sur cet ordinateur';
+  static const coupeCorps = 'Personne ne peut plus s’y connecter, même après un redémarrage. InformaTech en sera prévenu.';
+  static const nonCoupe = 'L’accès n’a pas pu être coupé';
+  static const nonCoupeCorps = 'Appelez InformaTech au $kInformatechTel.';
+  // No answer in 15 s: the cut may have happened (Styx, Yoda 23/12).
+  static const sansReponse = 'Coupure non confirmée';
+  static const sansReponseCorps =
+      'Appelez InformaTech au $kInformatechTel$_nbsp: il vérifiera si l’accès est bien coupé.';
   static const personne = 'Personne n’est connecté';
   static String permanent(String date) => 'Accès permanent jusqu’au $date';
   static String version(String v) => 'Version $v, modifiée par InformaTech.';
@@ -168,7 +184,7 @@ class _Couleurs {
   }
 }
 
-enum _Etape { question, enCours, arrete, arreteIci, arreteIciSansJeton, nonEcrit }
+enum _Etape { question, enCours, arrete, arreteIci, arreteIciSansJeton, nonEcrit, coupe, nonCoupe, sansReponse }
 
 /// The service's word (src/informatech_acces.rs `ArretFait::mot`). Anything else, an empty or error answer included,
 /// is « not written »: the window never says « arrêté » on a doubt.
@@ -183,6 +199,21 @@ _Etape _lire(String mot) {
     case 'non-ecrit':
     default:
       return _Etape.nonEcrit;
+  }
+}
+
+/// The cut's word (Zoro's Rust, `CoupeFaite`): `coupe` only when the PC step is done and holds across a reboot (Scylla
+/// condition 3); `sans-reponse` when the service took the request and did not answer within 15 s (the Rust side holds
+/// the 15 s). Anything else, an empty or error answer included, is « not cut ».
+_Etape _lireCoupure(String mot) {
+  switch (mot) {
+    case 'coupe':
+      return _Etape.coupe;
+    case 'sans-reponse':
+      return _Etape.sansReponse;
+    case 'non-coupe':
+    default:
+      return _Etape.nonCoupe;
   }
 }
 
@@ -271,6 +302,8 @@ class _FenetreState extends State<_Fenetre> {
   _Etape _etape = _Etape.question;
   Timer? _minuterie;
   bool _survol = false;
+  // « Couper l'accès » is running: only that button waits (Yoda 23/12).
+  bool _coupure = false;
 
   @override
   void initState() {
@@ -309,7 +342,7 @@ class _FenetreState extends State<_Fenetre> {
   void _armer() {
     _minuterie?.cancel();
     final Duration? delai = switch (_etape) {
-      _Etape.arrete => const Duration(seconds: 10),
+      _Etape.arrete || _Etape.coupe => const Duration(seconds: 10),
       _Etape.arreteIci || _Etape.arreteIciSansJeton => const Duration(seconds: 20),
       _ => null,
     };
@@ -341,6 +374,23 @@ class _FenetreState extends State<_Fenetre> {
     _changer(_lire(mot));
   }
 
+  /// « Couper l'accès »: once at a time here (the service also gives a second click the first one's answer).
+  Future<void> _couper() async {
+    if (_coupure) return;
+    setState(() => _coupure = true);
+    String mot;
+    try {
+      // Async on purpose: the engine answers after the PC steps, at most about 15 s.
+      mot = await bind.mainGetCommon(key: 'informatech-couper-acces');
+    } catch (_) {
+      mot = '';
+    }
+    if (!mounted) return;
+    _coupure = false;
+    _changer(_lireCoupure(mot));
+    WidgetsBinding.instance.addPostFrameCallback((_) => _garder.requestFocus());
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = _Couleurs.de(context);
@@ -350,6 +400,9 @@ class _FenetreState extends State<_Fenetre> {
       _Etape.arrete => _Textes.arrete,
       _Etape.arreteIci || _Etape.arreteIciSansJeton => _Textes.arreteIci,
       _Etape.nonEcrit => _Textes.nonEcrit,
+      _Etape.coupe => _Textes.coupe,
+      _Etape.nonCoupe => _Textes.nonCoupe,
+      _Etape.sansReponse => _Textes.sansReponse,
     };
     return Shortcuts(
       shortcuts: const {SingleActivator(LogicalKeyboardKey.escape): DismissIntent()},
@@ -500,11 +553,15 @@ class _FenetreState extends State<_Fenetre> {
   /// Messages: padding 22 26, tile beside a column (title, then its line 3 under, `texte-2`).
   Widget _corpsMessage(_Couleurs c, String titre) {
     final paragraphe = TextStyle(fontSize: 14, height: 21 / 14, color: c.texte2);
-    final nonEcrit = _etape == _Etape.nonEcrit;
+    // The access may still be open: shield, « Fermer » and « Couper l'accès », never closes by itself.
+    final ouvert = _etape == _Etape.nonEcrit || _etape == _Etape.nonCoupe || _etape == _Etape.sansReponse;
     final corps = switch (_etape) {
       _Etape.arreteIci => _Textes.arreteIciCorps,
       _Etape.arreteIciSansJeton => _Textes.arreteIciSansJetonCorps,
       _Etape.nonEcrit => _Textes.nonEcritCorps,
+      _Etape.coupe => _Textes.coupeCorps,
+      _Etape.nonCoupe => _Textes.nonCoupeCorps,
+      _Etape.sansReponse => _Textes.sansReponseCorps,
       _ => null,
     };
     return Padding(
@@ -514,7 +571,7 @@ class _FenetreState extends State<_Fenetre> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(children: [
-            nonEcrit
+            ouvert
                 ? _tuile('shield-alert', c.alerteFond, c.alerte)
                 : _tuile('circle-check', c.succesFond, c.succes),
             const SizedBox(width: 14),
@@ -532,9 +589,8 @@ class _FenetreState extends State<_Fenetre> {
               ),
             ),
           ]),
-          // Not on disk: « Fermer » only for now. Styx's « Couper l'accès » needs the engine's own cut, not written
-          // yet (Sanji's relais); no board for this window yet (Gon).
-          if (nonEcrit) ...[
+          // Styx 23/12: « Fermer » · « Couper l'accès » while the access may be open; « coupé »: « Fermer » only.
+          if (ouvert || _etape == _Etape.coupe) ...[
             const SizedBox(height: 20),
             Row(children: [
               Expanded(
@@ -544,7 +600,19 @@ class _FenetreState extends State<_Fenetre> {
                 ),
               ),
               const SizedBox(width: 12),
-              const Expanded(child: SizedBox()),
+              Expanded(
+                child: ouvert
+                    ? FocusTraversalOrder(
+                        order: const NumericFocusOrder(2),
+                        child: _Bouton(
+                          texte: _coupure ? _Textes.coupure : _Textes.couper,
+                          c: c,
+                          occupe: _coupure,
+                          surAppui: _coupure ? null : _couper,
+                        ),
+                      )
+                    : const SizedBox(),
+              ),
             ]),
           ],
         ],
@@ -780,7 +848,17 @@ class _Bouton extends StatefulWidget {
   final FocusNode? focusNode;
   final VoidCallback? surAppui;
   final bool autofocus;
-  const _Bouton({required this.texte, required this.c, this.focusNode, this.surAppui, this.autofocus = false});
+
+  /// Gon 23/12: the clicked button waits with a loader 14 and its words, at full opacity (the Hub's state).
+  final bool occupe;
+  const _Bouton({
+    required this.texte,
+    required this.c,
+    this.focusNode,
+    this.surAppui,
+    this.autofocus = false,
+    this.occupe = false,
+  });
 
   @override
   State<_Bouton> createState() => _BoutonState();
@@ -829,7 +907,18 @@ class _BoutonState extends State<_Bouton> {
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: c.traitChamp),
               ),
-              child: Text(widget.texte, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.titre)),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                if (widget.occupe) ...[
+                  // Drawn, not an asset: only Gon's fichiers/ go into the public fork, and it has no loader.
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: c.titre),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Text(widget.texte, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.titre)),
+              ]),
             ),
           ),
         ),
