@@ -8462,7 +8462,7 @@ mod test {
     /// the technician only through the per-connection switch, which starts off and only the viewer's option sets.
     #[test]
     fn informatech_s098_client_clipboard_gated_in_place() {
-        let tout = include_str!("connection.rs");
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
         let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
         let sub = place("fn can_sub_clipboard_service(&self) -> bool {");
@@ -8488,7 +8488,7 @@ mod test {
     /// when the switch opens and every second after (a Hub that quits closes the direction).
     #[test]
     fn informatech_s108_client_clipboard_needs_a_visible_notice() {
-        let tout = include_str!("connection.rs");
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
         let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
         let sub = place("fn can_sub_clipboard_service(&self) -> bool {");
@@ -8511,7 +8511,7 @@ mod test {
     /// S-098b: every value the switch takes is passed on to the client's connection manager window, which shows it.
     #[test]
     fn informatech_s098b_switch_reaches_the_client_window() {
-        let tout = include_str!("connection.rs");
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
         let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
         let avis = place("fn informatech_avis_presse_papiers_cm(&mut self) {");
@@ -8545,7 +8545,7 @@ mod test {
         assert!(corps.contains("if self.can_sub_clipboard_service() {"));
         assert!(corps.contains("crate::informatech_presse_papiers::publier(self.inner.id(), false);"));
         // Window side: the named switch is caught before the generic arm and stored on the row that is redrawn.
-        let cm = include_str!("../ui_cm_interface.rs");
+        let cm = include_str!("../ui_cm_interface.rs").replace("\r\n", "\n");
         let place_cm = |quoi: &str| cm.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
         let bras = place_cm("if name == crate::common::INFORMATECH_CM_PRESSE_PAPIERS_CLIENT =>");
         assert!(bras < place_cm("informatech_avis_presse_papiers(&self.cm, self.conn_id, enabled);"));
@@ -8696,7 +8696,7 @@ mod test {
     /// change of session.
     #[test]
     fn informatech_c1_r3_r6_r20_the_checked_window() {
-        let tout = include_str!("connection.rs");
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
         let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
         // R6, R20: on Windows only the checked start; upstream's join of any `_cm` pipe is never compiled there.
@@ -8727,7 +8727,7 @@ mod test {
         let minuterie = place("if let Some(texte) = conn.informatech_fenetre_a_fermer() {");
         assert!(src[minuterie..minuterie + 300].contains("Reponse::SansReponse, false).await;"));
         // Window side: the presentation goes out before the task reads or sends anything.
-        let cm = include_str!("../ui_cm_interface.rs");
+        let cm = include_str!("../ui_cm_interface.rs").replace("\r\n", "\n");
         let presente = cm.find("if let Some(p) = crate::informatech_cm::presentation() {").expect("presentation");
         let tache = cm.find("IpcTaskRunner::<T>::ipc_task(conn, cm).await;").expect("task");
         assert!(presente < tache);
@@ -8737,7 +8737,7 @@ mod test {
     /// `/valide` asked during the wait, the old one unsubscribed at once, never locked at its close, deaf after it.
     #[test]
     fn informatech_c1_r4_takeover_after_a_drop() {
-        let tout = include_str!("connection.rs");
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
         let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
         let reprise = place("async fn informatech_reprise(");
@@ -8769,7 +8769,7 @@ mod test {
     /// own, read without waiting; closed on 410, `fini` or `couper` for the token it holds, or 30 minutes of silence.
     #[test]
     fn informatech_c1_r10_r12_asked_again_during_the_connection() {
-        let tout = include_str!("connection.rs");
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
         let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
         let f = place("fn informatech_pendant(&mut self) -> Option<&'static str> {");
@@ -8793,13 +8793,13 @@ mod test {
     /// anything else of the close; the rotation never renews while the place is held.
     #[test]
     fn informatech_c1_r15_a_request_that_led_nowhere_renews_the_password() {
-        let tout = include_str!("connection.rs");
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
         let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let fermeture = src.find("async fn on_close(&mut self, reason: &str, lock: bool) {").expect("on_close");
         let corps = &src[fermeture..fermeture + 1200];
         assert!(corps.contains("if self.informatech_place.is_some() && !self.authorized {"));
         assert!(corps.contains("crate::informatech_acces::demande_sans_suite("));
-        let rotation = include_str!("../informatech_rotation.rs");
+        let rotation = include_str!("../informatech_rotation.rs").replace("\r\n", "\n");
         assert!(rotation.contains("if let Some(t0) = crate::informatech_acces::prendre_demande_sans_suite() {"));
         assert!(rotation.contains("if action == Action::Tourner && !crate::informatech_acces::Place::libre() {"));
     }

@@ -109,7 +109,9 @@ pub(crate) fn lire_reponse(statut: Option<u16>, corps: &[u8]) -> Reponse {
 
 /// R3: one line, no control, direction or invisible character, spaces folded, 40 characters at most.
 pub(crate) fn nom_affiche(s: &str) -> String {
-    let propre = nettoyer_au_plus(s, usize::MAX);
+    // A line break or a tab between two words is a space, not nothing: made one before the filter drops controls.
+    let espaces: String = s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let propre = nettoyer_au_plus(&espaces, usize::MAX);
     let plie = propre.split_whitespace().collect::<Vec<_>>().join(" ");
     plie.chars().take(MAX_NOM).collect()
 }
