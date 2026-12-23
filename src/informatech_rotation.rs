@@ -696,6 +696,10 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
         let mut jeton_appel: Option<String> = None;
         let mut dernier_appel: Option<u64> = None;
         let mut jeton_confirme: Option<String> = None;
+        // C1 (I2a, I3): « nothing waiting » is published by this service since its start; a waiting local stop is
+        // sent at once, then every 5 minutes.
+        crate::informatech_acces::service::publier_arret_au_demarrage();
+        let mut dernier_arret: Option<u64> = None;
         loop {
             let n = nb_connexions();
             let t = maintenant();
@@ -720,6 +724,7 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
                 journal(ligne);
             }
             if let Some(e) = lu {
+                crate::informatech_acces::service::tour_arret(&e.jeton, &e.url, &mut dernier_arret);
                 let mut action = decider(&e, n, fin_derniere, t, demarrage);
                 // C1 (I1, S-123): idle only: no connection, no request window, no login in progress (the connection
                 // asks itself every 15 s, R10).

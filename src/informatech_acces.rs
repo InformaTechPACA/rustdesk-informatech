@@ -325,6 +325,92 @@ impl Pauses {
     }
 }
 
+/// I3: a local stop of the standing agreement, kept under `arret` in `informatech-sans-clic.json` until the server's
+/// 204, or until the engine holds the token of a new opening (I8). While it is there: a click, always (R9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ArretLocal {
+    /// One random number per stop, 32 lowercase hex digits: a resend with the same one does nothing more.
+    pub arret: String,
+    /// The PC's clock at the stop, seconds since 1970 UTC: for the registry value and the display, never to date it.
+    pub t: u64,
+    /// SHA-256 of the token held at the stop, hex; None if there was none. Never the token itself.
+    #[serde(default)]
+    pub empreinte: Option<String>,
+}
+
+/// I3: tried at once, then every 5 minutes, then at each service start.
+pub(crate) const RELANCE_ARRET_S: u64 = 5 * 60;
+
+/// I3: whether a waiting stop is sent again now. A clock moved back sends at once.
+pub(crate) fn relancer_arret(dernier_envoi: Option<u64>, maintenant: u64) -> bool {
+    dernier_envoi.map_or(true, |t| maintenant < t || maintenant >= t.saturating_add(RELANCE_ARRET_S))
+}
+
+/// I3: what is kept of a token to recognise a new opening.
+pub(crate) fn empreinte(jeton: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(jeton.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// I3: the stop is dropped without being sent again once the engine holds another token: that new opening ended the
+/// agreement and carried the stop to the server itself (I8). A stop made with no token waits for one.
+pub(crate) fn arret_remplace(a: &ArretLocal, jeton: &str) -> bool {
+    a.empreinte.as_deref().is_some_and(|e| e != empreinte(jeton))
+}
+
+/// I3: `POST /v1/acces/sans-clic/retirer { jeton, arret, id? }`, sent with the token held now. `id`: the agreement
+/// the PC knows, for the server's journal only.
+pub(crate) fn corps_retirer(jeton: &str, a: &ArretLocal, id: Option<&str>) -> serde_json::Value {
+    let mut corps = serde_json::json!({ "jeton": jeton, "arret": a.arret });
+    if let Some(id) = id.filter(|i| !i.is_empty()) {
+        corps["id"] = serde_json::Value::from(id);
+    }
+    corps
+}
+
+/// I3: only the 204 removes the stop. Anything else, a 410 included, leaves it waiting.
+pub(crate) fn arret_confirme(statut: Option<u16>) -> bool {
+    statut == Some(204)
+}
+
+/// I3: the stop in the file's bytes. `Err`: not a JSON object, too big, or an `arret` that is not ours; the caller
+/// then counts a stop as waiting (R9: the local file only ever lowers).
+pub(crate) fn lire_arret(octets: &[u8]) -> Result<Option<ArretLocal>, ()> {
+    if octets.len() > MAX_FICHIER_PAUSES * 4 {
+        return Err(());
+    }
+    let Ok(serde_json::Value::Object(m)) = serde_json::from_slice::<serde_json::Value>(octets) else {
+        return Err(());
+    };
+    match m.get("arret") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value::<ArretLocal>(v.clone()).map(Some).map_err(|_| ()),
+    }
+}
+
+/// I3: the file with this stop set, or cleared (None), every other field kept as it was (`sansClic`, I2).
+pub(crate) fn avec_arret(octets: Option<&[u8]>, a: Option<&ArretLocal>) -> Vec<u8> {
+    let mut m = match octets.map(serde_json::from_slice::<serde_json::Value>) {
+        Some(Ok(serde_json::Value::Object(m))) => m,
+        _ => serde_json::Map::new(),
+    };
+    match a {
+        Some(a) => {
+            m.insert("arret".into(), serde_json::to_value(a).unwrap_or(serde_json::Value::Null));
+        }
+        None => {
+            m.remove("arret");
+        }
+    }
+    serde_json::to_vec(&serde_json::Value::Object(m)).unwrap_or_default()
+}
+
+/// I3: the agreement id the file holds (`sansClic.id`, I2), for the server's journal.
+pub(crate) fn id_connu(octets: &[u8]) -> Option<String> {
+    let v = serde_json::from_slice::<serde_json::Value>(octets).ok()?;
+    v.get("sansClic")?.get("id")?.as_str().map(|s| nettoyer_au_plus(s, MAX_NOM))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +459,61 @@ mod tests {
             let Reponse::Valide(v) = valide(corps) else { panic!("{corps}") };
             assert_eq!(v.technicien, None, "{corps}");
         }
+    }
+
+    fn arret(empreinte_de: Option<&str>) -> ArretLocal {
+        ArretLocal { arret: "0123456789abcdef0123456789abcdef".into(), t: 1_766_400_000, empreinte: empreinte_de.map(empreinte) }
+    }
+
+    /// I3: the stop is kept beside `sansClic`, read back the same, and a file that is not ours counts as a stop.
+    #[test]
+    fn i3_the_local_stop_lives_in_the_file_beside_the_agreement() {
+        let a = arret(Some("tok-A"));
+        let sans = br#"{"sansClic":{"id":"a1","endsAt":"2027-01-31T23:00:00.000Z"}}"#;
+        let avec = avec_arret(Some(sans), Some(&a));
+        assert_eq!(lire_arret(&avec), Ok(Some(a.clone())));
+        assert_eq!(id_connu(&avec).as_deref(), Some("a1"), "sansClic kept");
+        let sans_arret = avec_arret(Some(&avec), None);
+        assert_eq!(lire_arret(&sans_arret), Ok(None));
+        assert_eq!(id_connu(&sans_arret).as_deref(), Some("a1"));
+        // No file yet, or one that does not read: a fresh object with the stop only.
+        assert_eq!(lire_arret(&avec_arret(None, Some(&a))), Ok(Some(a.clone())));
+        assert_eq!(lire_arret(&avec_arret(Some(b"[1]"), Some(&a))), Ok(Some(a.clone())));
+        assert_eq!(lire_arret(b"{}"), Ok(None));
+        assert_eq!(lire_arret(br#"{"arret":null}"#), Ok(None));
+        for pas_a_nous in [&b""[..], b"[]", b"null", br#"{"arret":"oui"}"#, br#"{"arret":{"arret":"x"}}"#] {
+            assert_eq!(lire_arret(pas_a_nous), Err(()), "{}", String::from_utf8_lossy(pas_a_nous));
+        }
+        assert_eq!(lire_arret(&vec![b' '; MAX_FICHIER_PAUSES * 4 + 1]), Err(()), "too big");
+        // Never the token itself on disk.
+        assert!(!String::from_utf8_lossy(&avec).contains("tok-A"));
+    }
+
+    /// I3: sent with the token held now, `id` only when known; only a 204 removes it; at once, then every 5 minutes.
+    #[test]
+    fn i3_the_stop_is_sent_until_a_204() {
+        let a = arret(Some("tok-A"));
+        assert_eq!(corps_retirer("tok-B", &a, Some("a1")), serde_json::json!({"jeton":"tok-B","arret":a.arret,"id":"a1"}));
+        assert_eq!(corps_retirer("tok-B", &a, None), serde_json::json!({"jeton":"tok-B","arret":a.arret}));
+        assert_eq!(corps_retirer("tok-B", &a, Some("")), serde_json::json!({"jeton":"tok-B","arret":a.arret}));
+        assert!(arret_confirme(Some(204)));
+        for autre in [None, Some(200), Some(410), Some(404), Some(429), Some(500)] {
+            assert!(!arret_confirme(autre), "{autre:?}");
+        }
+        assert!(relancer_arret(None, 1000), "at once, and after a start");
+        assert!(!relancer_arret(Some(1000), 1000 + RELANCE_ARRET_S - 1));
+        assert!(relancer_arret(Some(1000), 1000 + RELANCE_ARRET_S));
+        assert!(relancer_arret(Some(1000), 999), "clock moved back");
+    }
+
+    /// I3, I8: a new opening (another token) drops the stop; the same token keeps it; a stop made with no token waits.
+    #[test]
+    fn i3_a_new_opening_clears_the_waiting_stop() {
+        assert!(!arret_remplace(&arret(Some("tok-A")), "tok-A"));
+        assert!(arret_remplace(&arret(Some("tok-A")), "tok-B"));
+        assert!(!arret_remplace(&arret(None), "tok-B"));
+        assert_eq!(empreinte("tok-A").len(), 64);
+        assert_ne!(empreinte("tok-A"), empreinte("tok-B"));
     }
 
     #[test]
@@ -683,6 +824,9 @@ pub(crate) mod service {
     const TEMPORAIRE_PAUSES: &str = "informatech-pauses.tmp";
     /// I2: the last `sansClic` and a waiting local stop (I3), in the same admin-only folder.
     const FICHIER_SANS_CLIC: &str = "informatech-sans-clic.json";
+    const TEMPORAIRE_SANS_CLIC: &str = "informatech-sans-clic.tmp";
+    /// I2a: the stop as the Hub reads it.
+    const CLE_SANS_CLIC: &str = r"SOFTWARE\InformaTech\OPMD-sans-clic";
 
     pub(crate) fn maintenant_s() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -784,21 +928,187 @@ pub(crate) mod service {
     /// is believed only when the file is absent, or reads as ours with no `arret`. Anything else (not trusted,
     /// unreadable, a stop) = a stop waits = a click.
     pub(crate) fn arret_local_en_attente() -> bool {
+        !matches!(etat_arret(), Some(None))
+    }
+
+    /// I3: the stop waiting in the file. None = cannot tell (folder or file not trusted, unreadable); Some(None) = none.
+    pub(crate) fn etat_arret() -> Option<Option<ArretLocal>> {
+        match lire_sans_clic()? {
+            None => Some(None),
+            Some(o) => lire_arret(&o).ok(),
+        }
+    }
+
+    /// I2, I3: the file's bytes. None = not trusted or unreadable; Some(None) = absent.
+    fn lire_sans_clic() -> Option<Option<Vec<u8>>> {
         use crate::informatech_journal::Niveau;
-        let Some(d) = crate::informatech_rotation::dossier_fiable() else {
-            return true;
-        };
+        let d = crate::informatech_rotation::dossier_fiable()?;
         let p = d.join(FICHIER_SANS_CLIC);
         match crate::informatech_rotation::niveau(&p) {
-            Niveau::Absent => false,
-            Niveau::Fiable => match std::fs::read(&p) {
-                Ok(o) if o.len() <= MAX_FICHIER_PAUSES * 4 => {
-                    !matches!(serde_json::from_slice::<serde_json::Value>(&o), Ok(serde_json::Value::Object(m)) if m.get("arret").map_or(true, |a| a.is_null()))
-                }
-                _ => true,
-            },
-            Niveau::Douteux => true,
+            Niveau::Absent => Some(None),
+            Niveau::Fiable => std::fs::read(&p).ok().filter(|o| o.len() <= MAX_FICHIER_PAUSES * 4).map(Some),
+            Niveau::Douteux => None,
         }
+    }
+
+    /// I2, I3: written as the pauses are, to a brand-new temporary file of the trusted folder, then renamed over the
+    /// old one. False = not written (the caller says so; never retried here).
+    fn ecrire_sans_clic(octets: &[u8]) -> bool {
+        use crate::informatech_journal::Niveau;
+        let ecrit = (|| -> Option<()> {
+            let d = crate::informatech_rotation::dossier_fiable()?;
+            let tmp = d.join(TEMPORAIRE_SANS_CLIC);
+            match std::fs::symlink_metadata(&tmp) {
+                Ok(m) if m.is_file() => std::fs::remove_file(&tmp).ok()?,
+                Ok(_) => return None,
+                Err(_) => {}
+            }
+            let cible = d.join(FICHIER_SANS_CLIC);
+            if crate::informatech_rotation::niveau(&cible) == Niveau::Douteux {
+                return None;
+            }
+            crate::informatech_rotation::ecrire_neuf(&tmp, octets).ok()?;
+            std::fs::rename(&tmp, &cible).ok()
+        })();
+        ecrit.is_some()
+    }
+
+    /// I2a: `HKLM\SOFTWARE\InformaTech\OPMD-sans-clic`, 64-bit view (this service is 64-bit), written by this SYSTEM
+    /// service only, inherited rights (users read). A waiting stop: `etat` = `en-attente`, `t` = the time of the stop
+    /// (REG_QWORD). Nothing waiting: `etat` = `rien`, no `t`. Nothing else in the key.
+    pub(crate) fn publier_arret(attente: Option<&ArretLocal>) {
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        let ecrit = RegKey::predef(HKEY_LOCAL_MACHINE).create_subkey(CLE_SANS_CLIC).and_then(|(cle, _)| match attente {
+            Some(a) => {
+                cle.set_value("etat", &"en-attente")?;
+                cle.set_value("t", &a.t)
+            }
+            None => {
+                cle.set_value("etat", &"rien")?;
+                match cle.delete_value("t") {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    r => r,
+                }
+            }
+        });
+        if ecrit.is_err() {
+            journal("the local stop's registry value could not be written");
+        }
+    }
+
+    /// I2a: at each service start, what the file says, so « nothing waiting » is only ever published by this service
+    /// since its start. A file it cannot read publishes nothing: the key stays as it was (a stop is never lost).
+    pub(crate) fn publier_arret_au_demarrage() {
+        if let Some(a) = etat_arret() {
+            publier_arret(a.as_ref());
+        }
+    }
+
+    /// I3, « Arrêter l'accès permanent »: the stop on disk first, then the registry value, then sent at once. A stop
+    /// already waiting is kept with its own number and sent again. Returns whether it is on disk: if not, the window
+    /// says so and offers « Couper l'accès »; it is still sent, since it can only lower.
+    pub(crate) fn arreter_permanent() -> bool {
+        let jeton = crate::informatech_rotation::acces().map(|(_, j)| j);
+        let lu = lire_sans_clic();
+        let deja = lu.as_ref().and_then(|o| o.as_deref()).and_then(|o| lire_arret(o).ok().flatten());
+        let a = deja.unwrap_or_else(|| ArretLocal {
+            arret: nouveau_numero(),
+            t: maintenant_s(),
+            empreinte: jeton.as_deref().map(empreinte),
+        });
+        // A file that is not trusted is never rewritten: the stop then lives in memory only, for this one send.
+        let ecrit = match &lu {
+            Some(o) => ecrire_sans_clic(&avec_arret(o.as_deref(), Some(&a))),
+            None => false,
+        };
+        if !ecrit {
+            journal("the local stop could not be written");
+        }
+        publier_arret(Some(&a));
+        let id = lu.flatten().and_then(|o| id_connu(&o));
+        std::thread::spawn(move || {
+            if let Some((url, jeton)) = crate::informatech_rotation::acces() {
+                if envoyer_arret_bloquant(&url, &jeton, &a, id.as_deref()) {
+                    effacer_arret(&a);
+                }
+            }
+        });
+        ecrit
+    }
+
+    /// I3: the stop is removed from the file only if it is still this one, then « nothing waiting » is published.
+    pub(crate) fn effacer_arret(a: &ArretLocal) {
+        let Some(lu) = lire_sans_clic() else {
+            journal("the local stop could not be removed: file not trusted");
+            return;
+        };
+        match lu.as_deref().map(lire_arret) {
+            Some(Ok(Some(ici))) if ici == *a => {
+                if !ecrire_sans_clic(&avec_arret(lu.as_deref(), None)) {
+                    journal("the local stop could not be removed");
+                    return;
+                }
+            }
+            // Already gone (absent file or no stop): only the registry value is brought in line.
+            None | Some(Ok(None)) => {}
+            // Another stop, or a file that does not read: left as it is.
+            _ => return,
+        }
+        publier_arret(None);
+    }
+
+    /// I3: the rotation's client rules (https only, Windows' certificates, no redirect), 5 s for the whole call. True
+    /// only on the 204.
+    pub(crate) async fn envoyer_arret(url: &str, jeton: &str, a: &ArretLocal, id: Option<&str>) -> bool {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(DELAI_VALIDE_S))
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .build()
+        else {
+            return false;
+        };
+        let r = client.post(format!("{url}/v1/acces/sans-clic/retirer")).json(&corps_retirer(jeton, a, id)).send().await;
+        let confirme = arret_confirme(r.ok().map(|r| r.status().as_u16()));
+        journal(if confirme { "local stop delivered (204)" } else { "local stop not delivered yet" });
+        confirme
+    }
+
+    pub(crate) fn envoyer_arret_bloquant(url: &str, jeton: &str, a: &ArretLocal, id: Option<&str>) -> bool {
+        match hbb_common::tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(envoyer_arret(url, jeton, a, id)),
+            Err(_) => false,
+        }
+    }
+
+    /// I3: one turn of the service's clock, with the token it holds now. A stop made under another token is dropped
+    /// (the new opening carried it, I8); otherwise it is sent again every 5 minutes, and at once after a start.
+    pub(crate) fn tour_arret(jeton: &str, url: &str, dernier_envoi: &mut Option<u64>) {
+        let Some(Some(a)) = etat_arret() else {
+            return;
+        };
+        if arret_remplace(&a, jeton) {
+            journal("a new opening cleared the waiting local stop");
+            effacer_arret(&a);
+            return;
+        }
+        let t = maintenant_s();
+        if !relancer_arret(*dernier_envoi, t) {
+            return;
+        }
+        *dernier_envoi = Some(t);
+        let id = lire_sans_clic().flatten().and_then(|o| id_connu(&o));
+        if envoyer_arret_bloquant(url, jeton, &a, id.as_deref()) {
+            effacer_arret(&a);
+        }
+    }
+
+    /// I3: one random number per stop, 16 bytes in hex.
+    fn nouveau_numero() -> String {
+        use hbb_common::rand::{rngs::OsRng, RngCore};
+        let mut b = [0u8; 16];
+        OsRng.fill_bytes(&mut b);
+        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
     /// R5: one more refusal (X, Esc, no answer, « Refuser »). Returns the end of the pause.

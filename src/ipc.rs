@@ -421,6 +421,10 @@ pub enum Data {
     /// InformaTech C1 (R6), inside the service only: the checked `--cm` pipe is gone. true = it had been reached (the
     /// window was shown, then lost), false = no checked `--cm` could be reached (nothing shown).
     InformatechCmPerdu(bool),
+    /// InformaTech C1 (I3): « Arrêter l'accès permanent ». Asked with None (the tray, in the user's session); the
+    /// service answers Some(true) once the stop is on disk, Some(false) if it could not be written (still sent).
+    #[cfg(windows)]
+    InformatechArretPermanent(Option<bool>),
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error
@@ -1117,6 +1121,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .send(&Data::SwitchSidesUuid(uuid, id, action, Some(allowed)))
                     .await
             );
+        }
+        // C1 (I3): a stop only lowers (a click again), so any local caller may ask it; nothing is read back from it.
+        #[cfg(windows)]
+        Data::InformatechArretPermanent(None) => {
+            let ecrit = crate::informatech_acces::service::arreter_permanent();
+            allow_err!(stream.send(&Data::InformatechArretPermanent(Some(ecrit))).await);
         }
         #[cfg(windows)]
         Data::ControlledSessionCount(_) => {
