@@ -286,7 +286,10 @@ class _FenetreState extends State<_Fenetre> {
     return Shortcuts(
       shortcuts: const {SingleActivator(LogicalKeyboardKey.escape): DismissIntent()},
       child: Actions(
-        actions: {DismissIntent: CallbackAction<DismissIntent>(onInvoke: (_) => _garderOuFermer())},
+        actions: {DismissIntent: CallbackAction<DismissIntent>(onInvoke: (_) {
+          _garderOuFermer();
+          return null;
+        })},
         child: Material(
           color: Colors.transparent,
           child: MouseRegion(
@@ -522,7 +525,12 @@ class _BoutonState extends State<_Bouton> {
             SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
             SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
           },
-          actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.surAppui?.call())},
+          actions: {
+            ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+              widget.surAppui?.call();
+              return null;
+            }),
+          },
           child: GestureDetector(
             onTap: widget.surAppui,
             child: Container(
@@ -564,7 +572,12 @@ class _CroixState extends State<_Croix> {
       child: FocusableActionDetector(
         onShowFocusHighlight: (v) => setState(() => _focus = v),
         mouseCursor: SystemMouseCursors.click,
-        actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.surAppui())},
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+            widget.surAppui();
+            return null;
+          }),
+        },
         child: GestureDetector(
           onTap: widget.surAppui,
           child: Container(
