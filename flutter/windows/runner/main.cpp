@@ -16,7 +16,9 @@ typedef void (*FUNC_RUSTDESK_FREE_ARGS)( char**, int);
 typedef int (*FUNC_RUSTDESK_GET_APP_NAME)(wchar_t*, int);
 typedef int (*FUNC_RUSTDESK_IS_DISABLE_INSTALLATION)();
 /// Note: `--server`, `--service` are already handled in [core_main.rs].
-const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
+/// InformaTech C1 (P4): `--informatech-arret` is the tray's stop window, its own process even when the main window is
+/// open (never dispatched to it as a link).
+const std::vector<std::string> parameters_white_list = {"--install", "--cm", "--informatech-arret"};
 
 const wchar_t* getWindowClassName();
 

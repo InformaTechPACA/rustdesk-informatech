@@ -2737,6 +2737,14 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
+    } else if key == "informatech-arreter-permanent" {
+        // InformaTech C1 (I3, P4): « Arrêter » in the stop window. An action behind a get: the window needs the answer
+        // (what to say next), and set_common returns nothing. Called with the async `mainGetCommon` only: it waits for
+        // the service, up to 15 s. Answers `arrete`, `arrete-ici` or `non-ecrit`; elsewhere than Windows, nothing to stop.
+        #[cfg(windows)]
+        return crate::ipc::informatech_arreter_permanent().mot().to_owned();
+        #[cfg(not(windows))]
+        return crate::informatech_acces::ArretFait::NonEcrit.mot().to_owned();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

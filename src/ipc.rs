@@ -421,10 +421,10 @@ pub enum Data {
     /// InformaTech C1 (R6), inside the service only: the checked `--cm` pipe is gone. true = it had been reached (the
     /// window was shown, then lost), false = no checked `--cm` could be reached (nothing shown).
     InformatechCmPerdu(bool),
-    /// InformaTech C1 (I3): « Arrêter l'accès permanent ». Asked with None (the tray, in the user's session); the
-    /// service answers Some(true) once the stop is on disk, Some(false) if it could not be written (still sent).
+    /// InformaTech C1 (I3, P4): « Arrêter l'accès permanent ». Asked with None (the stop window, in the user's
+    /// session); the service answers what the window then says (on disk and delivered, on disk only, not on disk).
     #[cfg(windows)]
-    InformatechArretPermanent(Option<bool>),
+    InformatechArretPermanent(Option<crate::informatech_acces::ArretFait>),
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error
@@ -1123,10 +1123,14 @@ async fn handle(data: Data, stream: &mut Connection) {
             );
         }
         // C1 (I3): a stop only lowers (a click again), so any local caller may ask it; nothing is read back from it.
+        // P4: it waits for the server (5 s at most), off this current-thread runtime so other pipes are still served.
+        // A stop that panicked or could not be run is « not written »: the window never says « arrêté » on a doubt.
         #[cfg(windows)]
         Data::InformatechArretPermanent(None) => {
-            let ecrit = crate::informatech_acces::service::arreter_permanent();
-            allow_err!(stream.send(&Data::InformatechArretPermanent(Some(ecrit))).await);
+            let fait = tokio::task::spawn_blocking(crate::informatech_acces::service::arreter_permanent)
+                .await
+                .unwrap_or(crate::informatech_acces::ArretFait::NonEcrit);
+            allow_err!(stream.send(&Data::InformatechArretPermanent(Some(fait))).await);
         }
         #[cfg(windows)]
         Data::ControlledSessionCount(_) => {
@@ -1651,6 +1655,31 @@ where
             }
         }
     }
+}
+
+/// InformaTech C1 (I3, P4): the stop window asks the service to stop the standing agreement, and waits for what to
+/// say. No service, no answer within 15 s (the send itself stops at 5 s), or a pipe error: « not written ».
+#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+pub async fn informatech_arreter_permanent() -> crate::informatech_acces::ArretFait {
+    use crate::informatech_acces::ArretFait;
+    const ATTENTE: std::time::Duration = std::time::Duration::from_secs(15);
+    let Ok(mut c) = connect(1_000, "").await else {
+        return ArretFait::NonEcrit;
+    };
+    if c.send(&Data::InformatechArretPermanent(None)).await.is_err() {
+        return ArretFait::NonEcrit;
+    }
+    let fin = std::time::Instant::now() + ATTENTE;
+    while let Some(reste) = fin.checked_duration_since(std::time::Instant::now()) {
+        match c.next_timeout(reste.as_millis().max(1) as u64).await {
+            Ok(Some(Data::InformatechArretPermanent(Some(fait)))) => return fait,
+            // Anything else the service sends on this pipe is not the answer.
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    ArretFait::NonEcrit
 }
 
 #[tokio::main(flavor = "current_thread")]

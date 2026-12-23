@@ -1,0 +1,586 @@
+// InformaTech C1 (I3, P4): « Arrêter l'accès permanent ? », the window the tray opens
+// (`--informatech-arret`, src/tray.rs), and what it says after « Arrêter » in the same window.
+//
+// Look: Gon's c1-visible SPEC §1 and board 5 (Jax informatech/brand/05-digital/hub/opmd/c1-visible, frozen 21/12,
+// D-243); words: Styx (Leia/revues/20261220-c1-textes-client.md §1, and « for Sanji » 1). Nothing here may change
+// without them. The answer comes from the service (`informatech-arreter-permanent`, src/flutter_ffi.rs): the window
+// says « arrêté » only when the stop is on disk.
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:window_manager/window_manager.dart';
+
+import '../../models/platform_model.dart';
+
+/// The tray starts the window with this argument first.
+const String kInformatechArgArret = '--informatech-arret';
+
+/// Added by the tray while a connection is open: one more paragraph (Styx 21/12).
+const String kInformatechArgEnConnexion = '--informatech-en-connexion';
+
+const String _nbsp = '\u00A0';
+
+/// Styx's words. No-break spaces inside « » and before : ; ? ! are U+00A0 (Gon §5: the font subset has no U+202F).
+class _Textes {
+  static const barre = 'InformaTech Assistance';
+  static const question = 'Arrêter l’accès permanent$_nbsp?';
+  static const questionCorps = 'InformaTech ne pourra plus se connecter sans votre clic.';
+  static const enConnexion =
+      'La connexion en cours reste ouverte. Pour y mettre fin, cliquez sur «$_nbsp' 'Terminer la session$_nbsp».';
+  static const garder = 'Garder';
+  static const arreter = 'Arrêter';
+  static const arrete = 'Accès permanent arrêté';
+  // The break before « sur cet ordinateur » is Gon's (board 5).
+  static const arreteIci = 'Accès permanent arrêté\nsur cet ordinateur';
+  static const arreteIciCorps = 'InformaTech sera prévenu dès que la connexion Internet revient.';
+  static const nonEcrit = 'L’accès permanent n’a pas pu être arrêté';
+  static const nonEcritCorps =
+      'InformaTech pourrait encore se connecter à cet ordinateur sans votre clic. Pour l’empêcher, coupez l’accès à distance.';
+  static const fermer = 'Fermer';
+}
+
+/// Gon's §4 tokens, light (`particuliers`) and dark (`pro`). Windows's app theme decides, live.
+class _Couleurs {
+  final Color surface, surface2, surfaceActive, fond, trait, traitFort, traitChamp;
+  final Color texte, texte2, titre, accent, focus, succes, succesFond, alerte, alerteFond;
+  const _Couleurs({
+    required this.surface,
+    required this.surface2,
+    required this.surfaceActive,
+    required this.fond,
+    required this.trait,
+    required this.traitFort,
+    required this.traitChamp,
+    required this.texte,
+    required this.texte2,
+    required this.titre,
+    required this.accent,
+    required this.focus,
+    required this.succes,
+    required this.succesFond,
+    required this.alerte,
+    required this.alerteFond,
+  });
+
+  static const clair = _Couleurs(
+    surface: Color(0xFFFFFFFF),
+    surface2: Color(0xFFF0EEFF),
+    surfaceActive: Color.fromRGBO(75, 69, 232, .10),
+    fond: Color(0xFFF7F6FF),
+    trait: Color(0xFFE2E0F5),
+    traitFort: Color(0xFFCDCAE8),
+    traitChamp: Color(0xFF827FA6),
+    texte: Color(0xFF1C1B3A),
+    texte2: Color(0xFF5A5880),
+    titre: Color(0xFF1E1A5E),
+    accent: Color(0xFF4B45E8),
+    focus: Color(0xFF4B45E8),
+    succes: Color(0xFF1D7A50),
+    succesFond: Color(0xFFE6F4EC),
+    alerte: Color(0xFF8A5300),
+    alerteFond: Color(0xFFFDF1DC),
+  );
+
+  static const sombre = _Couleurs(
+    surface: Color(0xFF19191B),
+    surface2: Color(0xFF232325),
+    surfaceActive: Color.fromRGBO(255, 255, 255, .08),
+    fond: Color(0xFF141415),
+    trait: Color.fromRGBO(237, 237, 237, .08),
+    traitFort: Color.fromRGBO(237, 237, 237, .16),
+    traitChamp: Color(0xFF727278),
+    texte: Color(0xFFE8F1FF),
+    texte2: Color(0xFFA1A1A6),
+    titre: Color(0xFFFFFFFF),
+    accent: Color(0xFF6FF3D6),
+    focus: Color(0xFF6FF3D6),
+    succes: Color(0xFF6FF3D6),
+    succesFond: Color.fromRGBO(111, 243, 214, .12),
+    alerte: Color(0xFFFFD28A),
+    alerteFond: Color.fromRGBO(255, 210, 138, .12),
+  );
+
+  /// Windows's high contrast mode: Gon says drop the tokens for the system colours. Flutter does not hand those over,
+  /// so plain black and white, no tinted ground (to settle with Gon if Chopper's VM shows a gap).
+  static _Couleurs contraste(bool sombre) {
+    final fondC = sombre ? Colors.black : Colors.white;
+    final texteC = sombre ? Colors.white : Colors.black;
+    return _Couleurs(
+      surface: fondC,
+      surface2: fondC,
+      surfaceActive: fondC,
+      fond: fondC,
+      trait: texteC,
+      traitFort: texteC,
+      traitChamp: texteC,
+      texte: texteC,
+      texte2: texteC,
+      titre: texteC,
+      accent: texteC,
+      focus: texteC,
+      succes: texteC,
+      succesFond: fondC,
+      alerte: texteC,
+      alerteFond: fondC,
+    );
+  }
+
+  static _Couleurs de(BuildContext context) {
+    final sombre = MediaQuery.platformBrightnessOf(context) == Brightness.dark;
+    if (MediaQuery.highContrastOf(context)) return contraste(sombre);
+    return sombre ? _Couleurs.sombre : _Couleurs.clair;
+  }
+}
+
+enum _Etape { question, enCours, arrete, arreteIci, nonEcrit }
+
+/// The service's word (src/informatech_acces.rs `ArretFait::mot`). Anything else, an empty or error answer included,
+/// is « not written »: the window never says « arrêté » on a doubt.
+_Etape _lire(String mot) {
+  switch (mot) {
+    case 'arrete':
+      return _Etape.arrete;
+    case 'arrete-ici':
+      return _Etape.arreteIci;
+    case 'non-ecrit':
+    default:
+      return _Etape.nonEcrit;
+  }
+}
+
+/// Gon §1: 480 wide, height from the content, centred, always on top, no resize. Runs as its own process.
+Future<void> runInformatechArret(List<String> args) async {
+  final enConnexion = args.contains(kInformatechArgEnConnexion);
+  await windowManager.ensureInitialized();
+  const options = WindowOptions(
+    size: Size(480, 220),
+    center: true,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    title: _Textes.barre,
+    titleBarStyle: TitleBarStyle.hidden,
+  );
+  runApp(_App(enConnexion: enConnexion));
+  await windowManager.waitUntilReadyToShow(options, () async {
+    await windowManager.setResizable(false);
+    await windowManager.setMinimizable(false);
+    await windowManager.setMaximizable(false);
+    await windowManager.show();
+    await windowManager.focus();
+  });
+}
+
+class _App extends StatelessWidget {
+  final bool enConnexion;
+  const _App({required this.enConnexion});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: _Textes.barre,
+      theme: ThemeData(fontFamily: 'Poppins', fontFamilyFallback: const ['Segoe UI']),
+      home: _Fenetre(enConnexion: enConnexion),
+    );
+  }
+}
+
+class _Fenetre extends StatefulWidget {
+  final bool enConnexion;
+  const _Fenetre({required this.enConnexion});
+
+  @override
+  State<_Fenetre> createState() => _FenetreState();
+}
+
+class _FenetreState extends State<_Fenetre> {
+  final _cle = GlobalKey();
+  final _garder = FocusNode(debugLabel: 'Garder');
+  _Etape _etape = _Etape.question;
+  Timer? _minuterie;
+  bool _survol = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Gon's table: focus on « Garder » at opening.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _garder.requestFocus();
+      _ajusterHauteur();
+    });
+  }
+
+  @override
+  void dispose() {
+    _minuterie?.cancel();
+    _garder.dispose();
+    super.dispose();
+  }
+
+  /// Height from the content, kept centred on the main screen.
+  Future<void> _ajusterHauteur() async {
+    final boite = _cle.currentContext?.findRenderObject() as RenderBox?;
+    if (boite == null || !boite.hasSize) return;
+    await windowManager.setSize(Size(480, boite.size.height));
+    await windowManager.center();
+  }
+
+  void _changer(_Etape e) {
+    if (!mounted) return;
+    setState(() => _etape = e);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _ajusterHauteur());
+    _armer();
+  }
+
+  /// Gon's table: « arrêté » closes after 10 s, « hors ligne » after 20 s, and waits while the pointer is on it.
+  /// The question and « not written » never close by themselves.
+  void _armer() {
+    _minuterie?.cancel();
+    final Duration? delai = switch (_etape) {
+      _Etape.arrete => const Duration(seconds: 10),
+      _Etape.arreteIci => const Duration(seconds: 20),
+      _ => null,
+    };
+    if (delai == null || _survol) return;
+    _minuterie = Timer(delai, _fermer);
+  }
+
+  Future<void> _fermer() async {
+    await windowManager.close();
+    exit(0);
+  }
+
+  /// « Garder », Esc and the cross on the question: nothing is stopped.
+  void _garderOuFermer() {
+    if (_etape == _Etape.enCours) return;
+    _fermer();
+  }
+
+  Future<void> _arreter() async {
+    if (_etape != _Etape.question) return;
+    setState(() => _etape = _Etape.enCours);
+    String mot;
+    try {
+      // Async on purpose: the service may wait up to 15 s for the server.
+      mot = await bind.mainGetCommon(key: 'informatech-arreter-permanent');
+    } catch (_) {
+      mot = '';
+    }
+    _changer(_lire(mot));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = _Couleurs.de(context);
+    final question = _etape == _Etape.question || _etape == _Etape.enCours;
+    final titre = switch (_etape) {
+      _Etape.question || _Etape.enCours => _Textes.question,
+      _Etape.arrete => _Textes.arrete,
+      _Etape.arreteIci => _Textes.arreteIci,
+      _Etape.nonEcrit => _Textes.nonEcrit,
+    };
+    return Shortcuts(
+      shortcuts: const {SingleActivator(LogicalKeyboardKey.escape): DismissIntent()},
+      child: Actions(
+        actions: {DismissIntent: CallbackAction<DismissIntent>(onInvoke: (_) => _garderOuFermer())},
+        child: Material(
+          color: Colors.transparent,
+          child: MouseRegion(
+            onEnter: (_) {
+              _survol = true;
+              _minuterie?.cancel();
+            },
+            onExit: (_) {
+              _survol = false;
+              _armer();
+            },
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: Container(
+                key: _cle,
+                width: 480,
+                decoration: BoxDecoration(
+                  color: c.surface,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: c.traitFort),
+                ),
+                clipBehavior: Clip.antiAlias,
+                // Screen readers: an alert dialog, the title as its name (Gon §1).
+                child: Semantics(
+                  scopesRoute: true,
+                  namesRoute: true,
+                  explicitChildNodes: true,
+                  liveRegion: !question,
+                  label: titre.replaceAll('\n', ' '),
+                  child: FocusTraversalGroup(
+                    policy: OrderedTraversalPolicy(),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _barre(c),
+                        question ? _corpsQuestion(c, titre) : _corpsMessage(c, titre),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Title bar 36 high, padding 0 13, `fond`, bottom line `trait`: app icon 16, 9, the name 12 `texte-2`, cross 15.
+  Widget _barre(_Couleurs c) {
+    return DragToMoveArea(
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 13),
+        decoration: BoxDecoration(color: c.fond, border: Border(bottom: BorderSide(color: c.trait))),
+        child: Row(
+          children: [
+            SvgPicture.asset('assets/informatech-assistance.svg', width: 16, height: 16),
+            const SizedBox(width: 9),
+            Text(_Textes.barre, style: TextStyle(fontSize: 12, color: c.texte2)),
+            const Spacer(),
+            // Tab order: the buttons, then the cross (Gon §1).
+            FocusTraversalOrder(
+              order: const NumericFocusOrder(3),
+              child: _Croix(couleur: c.texte2, focus: c.focus, surAppui: _garderOuFermer),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _tuile(String icone, Color fond, Color trait) {
+    return Container(
+      width: 48,
+      height: 48,
+      decoration: BoxDecoration(color: fond, borderRadius: BorderRadius.circular(14)),
+      alignment: Alignment.center,
+      child: SvgPicture.asset(
+        'assets/lucide-$icone.svg',
+        width: 24,
+        height: 24,
+        colorFilter: ColorFilter.mode(trait, BlendMode.srcIn),
+      ),
+    );
+  }
+
+  TextStyle _styleTitre(_Couleurs c) =>
+      TextStyle(fontSize: 20, height: 26 / 20, fontWeight: FontWeight.w600, color: c.titre);
+
+  /// Body padding 22 26 24; tile, 14, title; first paragraph `texte` 18 under, next ones `texte-2` 12 apart; two
+  /// buttons 40 high, 12 apart, 20 above.
+  Widget _corpsQuestion(_Couleurs c, String titre) {
+    final paragraphe = TextStyle(fontSize: 14, height: 21 / 14, color: c.texte2);
+    final actif = _etape == _Etape.question;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(26, 22, 26, 24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(children: [
+            _tuile('unplug', c.surfaceActive, c.accent),
+            const SizedBox(width: 14),
+            Expanded(child: Text(titre, style: _styleTitre(c))),
+          ]),
+          const SizedBox(height: 18),
+          Text(_Textes.questionCorps, style: paragraphe.copyWith(color: c.texte)),
+          if (widget.enConnexion) ...[
+            const SizedBox(height: 12),
+            Text(_Textes.enConnexion, style: paragraphe),
+          ],
+          const SizedBox(height: 20),
+          Row(children: [
+            Expanded(
+              child: FocusTraversalOrder(
+                order: const NumericFocusOrder(1),
+                child: _Bouton(
+                  texte: _Textes.garder,
+                  c: c,
+                  focusNode: _garder,
+                  surAppui: actif ? _garderOuFermer : null,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: FocusTraversalOrder(
+                order: const NumericFocusOrder(2),
+                child: _Bouton(texte: _Textes.arreter, c: c, surAppui: actif ? _arreter : null),
+              ),
+            ),
+          ]),
+        ],
+      ),
+    );
+  }
+
+  /// Messages: padding 22 26, tile beside a column (title, then its line 3 under, `texte-2`).
+  Widget _corpsMessage(_Couleurs c, String titre) {
+    final paragraphe = TextStyle(fontSize: 14, height: 21 / 14, color: c.texte2);
+    final nonEcrit = _etape == _Etape.nonEcrit;
+    final corps = switch (_etape) {
+      _Etape.arreteIci => _Textes.arreteIciCorps,
+      _Etape.nonEcrit => _Textes.nonEcritCorps,
+      _ => null,
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(26, 22, 26, 22),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(children: [
+            nonEcrit
+                ? _tuile('shield-alert', c.alerteFond, c.alerte)
+                : _tuile('circle-check', c.succesFond, c.succes),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(titre, style: _styleTitre(c)),
+                  if (corps != null) ...[
+                    const SizedBox(height: 3),
+                    Text(corps, style: paragraphe),
+                  ],
+                ],
+              ),
+            ),
+          ]),
+          // Not on disk: « Fermer » only for now. Styx's « Couper l'accès » needs the engine's own cut, not written
+          // yet (Sanji's relais); no board for this window yet (Gon).
+          if (nonEcrit) ...[
+            const SizedBox(height: 20),
+            Row(children: [
+              Expanded(
+                child: FocusTraversalOrder(
+                  order: const NumericFocusOrder(1),
+                  child: _Bouton(texte: _Textes.fermer, c: c, focusNode: _garder, surAppui: _fermer, autofocus: true),
+                ),
+              ),
+              const SizedBox(width: 12),
+              const Expanded(child: SizedBox()),
+            ]),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Gon §1: radius 8, border 1 `trait-champ`, ground `surface-2`, 14 weight 600 `titre`, the same look for both
+/// buttons always; focus 2 px `focus`, 2 px away.
+class _Bouton extends StatefulWidget {
+  final String texte;
+  final _Couleurs c;
+  final FocusNode? focusNode;
+  final VoidCallback? surAppui;
+  final bool autofocus;
+  const _Bouton({required this.texte, required this.c, this.focusNode, this.surAppui, this.autofocus = false});
+
+  @override
+  State<_Bouton> createState() => _BoutonState();
+}
+
+class _BoutonState extends State<_Bouton> {
+  bool _focus = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.c;
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _focus ? c.focus : Colors.transparent, width: 2),
+      ),
+      child: Semantics(
+        button: true,
+        enabled: widget.surAppui != null,
+        label: widget.texte,
+        excludeSemantics: true,
+        child: FocusableActionDetector(
+          focusNode: widget.focusNode,
+          autofocus: widget.autofocus,
+          enabled: widget.surAppui != null,
+          onShowFocusHighlight: (v) => setState(() => _focus = v),
+          mouseCursor: widget.surAppui != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
+          shortcuts: const {
+            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+          },
+          actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.surAppui?.call())},
+          child: GestureDetector(
+            onTap: widget.surAppui,
+            child: Container(
+              height: 40,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: c.surface2,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.traitChamp),
+              ),
+              child: Text(widget.texte, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.titre)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The cross, 15, in the title bar: the same as Esc.
+class _Croix extends StatefulWidget {
+  final Color couleur, focus;
+  final VoidCallback surAppui;
+  const _Croix({required this.couleur, required this.focus, required this.surAppui});
+
+  @override
+  State<_Croix> createState() => _CroixState();
+}
+
+class _CroixState extends State<_Croix> {
+  bool _focus = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: _Textes.fermer,
+      excludeSemantics: true,
+      child: FocusableActionDetector(
+        onShowFocusHighlight: (v) => setState(() => _focus = v),
+        mouseCursor: SystemMouseCursors.click,
+        actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.surAppui())},
+        child: GestureDetector(
+          onTap: widget.surAppui,
+          child: Container(
+            decoration: BoxDecoration(
+              border: Border.all(color: _focus ? widget.focus : Colors.transparent, width: 2),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: SvgPicture.asset(
+              'assets/lucide-x.svg',
+              width: 15,
+              height: 15,
+              colorFilter: ColorFilter.mode(widget.couleur, BlendMode.srcIn),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

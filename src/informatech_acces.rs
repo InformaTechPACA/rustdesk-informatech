@@ -373,6 +373,43 @@ pub(crate) fn arret_confirme(statut: Option<u16>) -> bool {
     statut == Some(204)
 }
 
+/// I3, P4: what the window says after « Arrêter » (Gon's c1-visible SPEC §1, board 5; Styx's words, Leia
+/// revues/20261220-c1-textes-client.md §1 and « for Sanji » 1). `pub`: it travels in `ipc::Data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArretFait {
+    /// On disk, and the server answered 204: « Accès permanent arrêté ».
+    Arrete,
+    /// On disk, the server not reached (or no token yet): « Accès permanent arrêté sur cet ordinateur. InformaTech
+    /// sera prévenu dès que la connexion Internet revient. » The local stop holds without the server (Scylla 20/12).
+    ArreteIci,
+    /// Not on disk, whatever the server said, or the service could not be asked: « L'accès permanent n'a pas pu être
+    /// arrêté ». « Pourrait » in its sentence stays true either way (Styx).
+    NonEcrit,
+}
+
+/// I3, P4: the disk decides first. A 204 without the disk still reads « not stopped »: nothing on this PC holds the
+/// stop, and Styx's « pourrait » stays true.
+pub(crate) fn arret_fait(ecrit: bool, livre: bool) -> ArretFait {
+    match (ecrit, livre) {
+        (false, _) => ArretFait::NonEcrit,
+        (true, true) => ArretFait::Arrete,
+        (true, false) => ArretFait::ArreteIci,
+    }
+}
+
+/// I3, P4: the word the client app gets for each outcome (`main_get_common`). The window
+/// (informatech_arret.dart `_lire`) reads anything else, an empty answer included, as `non-ecrit`: it never says
+/// « arrêté » on a doubt.
+impl ArretFait {
+    pub(crate) fn mot(self) -> &'static str {
+        match self {
+            ArretFait::Arrete => "arrete",
+            ArretFait::ArreteIci => "arrete-ici",
+            ArretFait::NonEcrit => "non-ecrit",
+        }
+    }
+}
+
 /// I3: the stop in the file's bytes. `Err`: not a JSON object, too big, or an `arret` that is not ours; the caller
 /// then counts a stop as waiting (R9: the local file only ever lowers).
 pub(crate) fn lire_arret(octets: &[u8]) -> Result<Option<ArretLocal>, ()> {
@@ -414,6 +451,28 @@ pub(crate) fn id_connu(octets: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P4: the disk decides first; only a stop on disk AND delivered reads « Accès permanent arrêté ». The words are
+    /// the ones informatech_arret.dart matches.
+    #[test]
+    fn informatech_p4_what_the_stop_window_says() {
+        assert_eq!(arret_fait(false, false), ArretFait::NonEcrit);
+        assert_eq!(arret_fait(false, true), ArretFait::NonEcrit, "a 204 without the disk is not « arrêté »");
+        assert_eq!(arret_fait(true, false), ArretFait::ArreteIci);
+        assert_eq!(arret_fait(true, true), ArretFait::Arrete);
+        let mots: Vec<_> = [ArretFait::Arrete, ArretFait::ArreteIci, ArretFait::NonEcrit].iter().map(|f| f.mot()).collect();
+        assert_eq!(mots, ["arrete", "arrete-ici", "non-ecrit"]);
+        let fenetre = include_str!("../flutter/lib/desktop/pages/informatech_arret.dart").replace("\r\n", "\n");
+        for m in &mots {
+            assert!(fenetre.contains(&format!("'{m}'")), "the window reads {m}");
+        }
+        // The tray's argument opens that window in its own process, never as a link to the main window.
+        assert!(fenetre.contains("const String kInformatechArgArret = '--informatech-arret';"));
+        let lanceur = include_str!("../flutter/windows/runner/main.cpp");
+        assert!(lanceur.contains(r#"{"--install", "--cm", "--informatech-arret"}"#));
+        let principal = include_str!("../flutter/lib/main.dart");
+        assert!(principal.contains("args.first == kInformatechArgArret"));
+    }
 
     const MAINTENANT_MS: i64 = 1_766_400_000_000; // 22/12/2026, 10:40 UTC
 
@@ -1017,17 +1076,19 @@ pub(crate) mod service {
         }
     }
 
-    /// I3, « Arrêter l'accès permanent »: the stop on disk first, then the registry value, then sent at once. A stop
-    /// already waiting is kept with its own number and sent again. Returns whether it is on disk: if not, the window
-    /// says so and offers « Couper l'accès »; it is still sent, since it can only lower.
-    pub(crate) fn arreter_permanent() -> bool {
-        let jeton = crate::informatech_rotation::acces().map(|(_, j)| j);
+    /// I3, « Arrêter l'accès permanent »: the stop on disk first, then the registry value, then sent at once and
+    /// waited for (5 s at most, the call's own limit), so the window can tell « arrêté » from « arrêté sur cet
+    /// ordinateur ». A stop already waiting is kept with its own number and sent again. Not on disk: the window says
+    /// so and offers « Couper l'accès »; it is still sent, since it can only lower. Blocking: never call it on an
+    /// async task (the IPC handler runs it with `spawn_blocking`).
+    pub(crate) fn arreter_permanent() -> super::ArretFait {
+        let acces = crate::informatech_rotation::acces();
         let lu = lire_sans_clic();
         let deja = lu.as_ref().and_then(|o| o.as_deref()).and_then(|o| lire_arret(o).ok().flatten());
         let a = deja.unwrap_or_else(|| ArretLocal {
             arret: nouveau_numero(),
             t: maintenant_s(),
-            empreinte: jeton.as_deref().map(empreinte),
+            empreinte: acces.as_ref().map(|(_, j)| empreinte(j)),
         });
         // A file that is not trusted is never rewritten: the stop then lives in memory only, for this one send.
         let ecrit = match &lu {
@@ -1039,14 +1100,15 @@ pub(crate) mod service {
         }
         publier_arret(Some(&a));
         let id = lu.flatten().and_then(|o| id_connu(&o));
-        std::thread::spawn(move || {
-            if let Some((url, jeton)) = crate::informatech_rotation::acces() {
-                if envoyer_arret_bloquant(&url, &jeton, &a, id.as_deref()) {
-                    effacer_arret(&a);
-                }
-            }
-        });
-        ecrit
+        // No token yet: the stop waits for one (tour_arret), and the window says « sur cet ordinateur ».
+        let livre = match &acces {
+            Some((url, jeton)) => envoyer_arret_bloquant(url, jeton, &a, id.as_deref()),
+            None => false,
+        };
+        if livre {
+            effacer_arret(&a);
+        }
+        super::arret_fait(ecrit, livre)
     }
 
     /// I3: the stop is removed from the file only if it is still this one, then « nothing waiting » is published.

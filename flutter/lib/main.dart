@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/pages/informatech_arret.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
 import 'package:flutter_hbb/desktop/pages/server_page.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_file_transfer_screen.dart';
@@ -103,6 +104,11 @@ Future<void> main(List<String> args) async {
       default:
         break;
     }
+  } else if (args.isNotEmpty && args.first == kInformatechArgArret) {
+    // InformaTech C1 (P4): the tray's « Arrêter l'accès permanent ? », alone in its process.
+    await windowManager.ensureInitialized();
+    await initEnv(kAppTypeMain);
+    await runInformatechArret(args);
   } else if (args.isNotEmpty && args.first == '--cm') {
     debugPrint("--cm started");
     desktopType = DesktopType.cm;

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img"><title>InformaTech Assistance (petites tailles)</title>
+<defs>
+<linearGradient id="irise" gradientUnits="userSpaceOnUse" x1="30" y1="40" x2="226" y2="236"><stop offset="0" stop-color="#6FF3D6"/><stop offset="0.35" stop-color="#4CC9F0"/><stop offset="0.7" stop-color="#8B7CF6"/><stop offset="1" stop-color="#E7A6FF"/></linearGradient>
+<linearGradient id="onde" gradientUnits="userSpaceOnUse" x1="60" y1="50" x2="116" y2="100"><stop offset="0" stop-color="#6FF3D6"/><stop offset="1" stop-color="#4CC9F0"/></linearGradient>
+<linearGradient id="main" gradientUnits="userSpaceOnUse" x1="110" y1="90" x2="200" y2="220"><stop offset="0" stop-color="#E7A6FF"/><stop offset="1" stop-color="#8B7CF6"/></linearGradient>
+<radialGradient id="nuit" cx="0.28" cy="0.18" r="1"><stop offset="0" stop-color="#1B2350"/><stop offset="0.65" stop-color="#070A1C"/></radialGradient>
+<radialGradient id="lueur" cx="0.45" cy="0.42" r="0.5"><stop offset="0" stop-color="#4CC9F0" stop-opacity="0.14"/><stop offset="1" stop-color="#4CC9F0" stop-opacity="0"/></radialGradient>
+<clipPath id="carre"><rect width="256" height="256" rx="58"/></clipPath>
+</defs>
+<rect width="256" height="256" rx="58" fill="url(#nuit)"/>
+<g clip-path="url(#carre)">
+<rect width="256" height="256" fill="url(#lueur)"/>
+<g fill="none" stroke="url(#irise)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"><rect x="30" y="40" width="196" height="146" rx="24"/><path d="M128 186 V214 M84 216 H172"/></g>
+
+<g fill="#0A0F26" stroke="#0A0F26" stroke-width="26" stroke-linejoin="round"><polygon points="118.0,92.0 118.0,204.0 146.0,178.2 165.0,219.7 185.2,210.7 166.2,170.4 203.1,170.4"/></g>
+<g fill="url(#main)" stroke="url(#main)" stroke-width="6" stroke-linejoin="round"><polygon points="118.0,92.0 118.0,204.0 146.0,178.2 165.0,219.7 185.2,210.7 166.2,170.4 203.1,170.4"/></g>
+</g>
+<rect x="1.5" y="1.5" width="253" height="253" rx="56.5" fill="none" stroke="#B9C3E6" stroke-opacity="0.22" stroke-width="3"/>
+</svg>
