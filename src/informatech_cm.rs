@@ -167,7 +167,7 @@ pub(crate) mod service {
         if let Some((nonce, pid)) = actuel(session) {
             match joindre(&nonce, pid, session).await {
                 Ok(s) => return Ok(s),
-                Err(e) => log::warn!("{e}"),
+                Err(e) => hbb_common::log::warn!("{e}"),
             }
         }
         let (nonce, pid) = lancer(session)?;
