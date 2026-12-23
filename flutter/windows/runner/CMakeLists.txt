@@ -28,8 +28,8 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_MINOR=${FLUTT
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_PATCH=${FLUTTER_VERSION_PATCH}")
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_BUILD=${FLUTTER_VERSION_BUILD}")
 
-# InformaTech C1 (I2b, Scylla 23/12): our own version in the exe's PrivateBuild, which the kit and the Hub read to tell
-# a visible engine (no PrivateBuild = an older engine). From the build's OPMD_VERSION: the tag in the release workflow,
+# InformaTech C1 (I2b, Scylla 23/12): our own version in the exe's PrivateBuild; the Hub reads a non-empty one as a
+# visible engine (jeton.rs moteur_visible; none = an older engine). From the build's OPMD_VERSION: the tag in the release workflow,
 # -Version in 03-compiler.ps1. Digits only (0.1.10); anything else, or none, leaves the field out.
 if(DEFINED ENV{OPMD_VERSION} AND "$ENV{OPMD_VERSION}" MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
   target_compile_definitions(${BINARY_NAME} PRIVATE "INFORMATECH_VERSION=\"$ENV{OPMD_VERSION}\"")
