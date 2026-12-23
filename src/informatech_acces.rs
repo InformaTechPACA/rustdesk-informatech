@@ -460,19 +460,59 @@ pub(crate) fn lire_arret(octets: &[u8]) -> Result<Option<ArretLocal>, ()> {
 
 /// I3: the file with this stop set, or cleared (None), every other field kept as it was (`sansClic`, I2).
 pub(crate) fn avec_arret(octets: Option<&[u8]>, a: Option<&ArretLocal>) -> Vec<u8> {
+    avec_champ(octets, "arret", a.map(|a| serde_json::to_value(a).unwrap_or(serde_json::Value::Null)))
+}
+
+/// I2: the file with this agreement kept, or removed (None), every other field kept as it was (`arret`, I3).
+pub(crate) fn avec_sans_clic(octets: Option<&[u8]>, s: Option<&SansClic>) -> Vec<u8> {
+    avec_champ(octets, "sansClic", s.map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null)))
+}
+
+fn avec_champ(octets: Option<&[u8]>, cle: &str, valeur: Option<serde_json::Value>) -> Vec<u8> {
     let mut m = match octets.map(serde_json::from_slice::<serde_json::Value>) {
         Some(Ok(serde_json::Value::Object(m))) => m,
         _ => serde_json::Map::new(),
     };
-    match a {
-        Some(a) => {
-            m.insert("arret".into(), serde_json::to_value(a).unwrap_or(serde_json::Value::Null));
+    match valeur {
+        Some(v) => {
+            m.insert(cle.into(), v);
         }
         None => {
-            m.remove("arret");
+            m.remove(cle);
         }
     }
     serde_json::to_vec(&serde_json::Value::Object(m)).unwrap_or_default()
+}
+
+/// I2: the longest field of an agreement kept on disk. The file is read up to `MAX_FICHIER_PAUSES * 4` bytes and a
+/// longer one counts as « a stop waits » (R9): an agreement the server sent with an oversized field must never fill
+/// it, or no stop could be written afterwards. Such an agreement is kept in memory only.
+pub(crate) const MAX_CHAMP_SANS_CLIC: usize = 64;
+
+/// I2: whether this agreement may go on disk.
+pub(crate) fn sans_clic_gardable(s: &SansClic) -> bool {
+    let court = |c: &Option<String>| c.as_ref().map_or(true, |c| c.len() <= MAX_CHAMP_SANS_CLIC);
+    s.id.len() <= MAX_CHAMP_SANS_CLIC && court(&s.agreed_at) && court(&s.ends_at)
+}
+
+/// I2: the agreement the file holds. None: absent, or not one we read.
+pub(crate) fn sans_clic_connu(octets: &[u8]) -> Option<SansClic> {
+    let v = serde_json::from_slice::<serde_json::Value>(octets).ok()?;
+    serde_json::from_value(v.get("sansClic")?.clone()).ok()
+}
+
+/// I2: what the file part writes, given the file's bytes (None = absent) and the agreement memory holds now.
+/// None = nothing to write: already there, or a file whose stop does not read (rewriting it could only drop a stop that
+/// counts as waiting, R9: the local file only ever lowers).
+pub(crate) fn fichier_avec_accord(octets: Option<&[u8]>, connu: Option<&SansClic>) -> Option<Vec<u8>> {
+    if octets.is_some_and(|o| lire_arret(o).is_err()) {
+        return None;
+    }
+    let a_garder = connu.filter(|s| sans_clic_gardable(s));
+    if octets.and_then(sans_clic_connu).as_ref() == a_garder {
+        return None;
+    }
+    Some(avec_sans_clic(octets, a_garder))
 }
 
 /// I3: the agreement id the file holds (`sansClic.id`, I2), for the server's journal.
@@ -484,6 +524,65 @@ pub(crate) fn id_connu(octets: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// I2, the file part: the agreement goes on disk beside the stop, never over a stop that does not read, never
+    /// with an oversized field, and only when it changed.
+    #[test]
+    fn i2_the_agreement_is_kept_beside_the_stop() {
+        let s = SansClic { id: "a1".into(), agreed_at: Some("2026-12-01T10:00:00.000Z".into()), ends_at: Some("2027-03-10T23:00:00.000Z".into()) };
+        let arret = ArretLocal { arret: "0".repeat(32), t: 1_766_000_000, empreinte: None };
+        // Absent file: written with the agreement only; nothing known = nothing written.
+        let neuf = fichier_avec_accord(None, Some(&s)).unwrap();
+        assert_eq!(sans_clic_connu(&neuf), Some(s.clone()));
+        assert_eq!(lire_arret(&neuf), Ok(None), "no stop appears");
+        assert_eq!(fichier_avec_accord(None, None), None);
+        // Same agreement already there: no write.
+        assert_eq!(fichier_avec_accord(Some(neuf.as_slice()), Some(&s)), None);
+        // A waiting stop is kept, whichever field is written.
+        let avec_stop = avec_arret(Some(neuf.as_slice()), Some(&arret));
+        let autre = SansClic { id: "b2".into(), ..s.clone() };
+        let ecrit = fichier_avec_accord(Some(avec_stop.as_slice()), Some(&autre)).unwrap();
+        assert_eq!(lire_arret(&ecrit), Ok(Some(arret.clone())));
+        assert_eq!(id_connu(&ecrit).as_deref(), Some("b2"));
+        // Memory empty (a stop delivered, fini, couper, 410): the copy goes, the stop stays.
+        let vide = fichier_avec_accord(Some(ecrit.as_slice()), None).unwrap();
+        assert_eq!(sans_clic_connu(&vide), None);
+        assert_eq!(lire_arret(&vide), Ok(Some(arret.clone())));
+        // R9: a file whose stop does not read is never rewritten (it counts as a stop waiting).
+        let douteux: [&[u8]; 4] = [b"pas du json", b"[]", br#"{"arret":"court"}"#, br#"{"arret":{"arret":1}}"#];
+        for douteux in douteux {
+            assert_eq!(fichier_avec_accord(Some(douteux), Some(&s)), None, "{}", String::from_utf8_lossy(douteux));
+        }
+        // An oversized field stays in memory only: on disk, nothing (and an older copy goes).
+        let long = SansClic { id: "x".repeat(MAX_CHAMP_SANS_CLIC + 1), ..s.clone() };
+        assert!(!sans_clic_gardable(&long));
+        assert_eq!(fichier_avec_accord(None, Some(&long)), None);
+        let sans = fichier_avec_accord(Some(neuf.as_slice()), Some(&long)).unwrap();
+        assert_eq!(sans_clic_connu(&sans), None);
+        let date_longue = SansClic { ends_at: Some("9".repeat(MAX_CHAMP_SANS_CLIC + 1)), ..s.clone() };
+        assert!(!sans_clic_gardable(&date_longue));
+        assert!(sans_clic_gardable(&SansClic { agreed_at: None, ends_at: None, ..s.clone() }));
+        // The biggest file it can write stays far under what the reader accepts.
+        let max = SansClic {
+            id: "i".repeat(MAX_CHAMP_SANS_CLIC),
+            agreed_at: Some("a".repeat(MAX_CHAMP_SANS_CLIC)),
+            ends_at: Some("e".repeat(MAX_CHAMP_SANS_CLIC)),
+        };
+        let gros = avec_arret(None, Some(&ArretLocal { empreinte: Some("f".repeat(64)), ..arret.clone() }));
+        let plein = avec_sans_clic(Some(gros.as_slice()), Some(&max));
+        assert!(plein.len() < MAX_FICHIER_PAUSES, "{} bytes, the reader takes {}", plein.len(), MAX_FICHIER_PAUSES * 4);
+        // Every writer of the file holds its lock, and the agreement is written under it.
+        let src = include_str!("informatech_acces.rs").replace("\r\n", "\n");
+        let service = &src[src.rfind("pub(crate) mod service {").unwrap()..];
+        assert_eq!(service.matches("ecrire_sans_clic(&").count(), 3, "three writers: the agreement, a stop, a stop removed");
+        for f in ["fn garder_accord() {", "pub(crate) fn arreter_permanent() -> super::ArretFait {", "pub(crate) fn effacer_arret(a: &ArretLocal) {"] {
+            let d = service.find(f).unwrap();
+            let corps = &service[d..d + service[d..].find("\n    }\n").unwrap()];
+            let verrou = corps.find("let _f = fichier();").unwrap_or_else(|| panic!("{f}: no lock"));
+            assert!(verrou < corps.find("ecrire_sans_clic(&").unwrap(), "{f}: written before the lock");
+            assert!(verrou < corps.find("lire_sans_clic()").unwrap(), "{f}: read before the lock");
+        }
+    }
 
     /// P4, I2: what the tray learns from each answer, and the date it shows: the last full day, never with a stop
     /// waiting, never past or over 366 days.
@@ -976,13 +1075,22 @@ pub(crate) mod service {
     /// I2a: the stop as the Hub reads it.
     const CLE_SANS_CLIC: &str = r"SOFTWARE\InformaTech\OPMD-sans-clic";
 
-    /// I2, P4: the last agreement the server gave this service (memory only for now; the file part of I2 needs one
-    /// lock with the stop's read-modify-write first), with the count of stops delivered or carried since the start
-    /// (Scylla fd1c7ffa, note 1). None = no answer since the start, or a stop since the last one.
+    /// I2, P4: the last agreement the server gave this service, with the count of stops delivered or carried since
+    /// the start (Scylla fd1c7ffa, note 1). None = no answer since the start, or a stop since the last one. The file
+    /// keeps a copy (`garder_accord`) for the agreement's id that a stop sends; the tray and the logins read memory
+    /// only, so a copy left by an earlier start is never shown before the server answered again.
     static ACCORD: std::sync::Mutex<(u64, Option<SansClic>)> = std::sync::Mutex::new((0, None));
 
     fn accord() -> std::sync::MutexGuard<'static, (u64, Option<SansClic>)> {
         ACCORD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// I2, I3: one lock for every read-modify-write of `informatech-sans-clic.json`, the stop's and the agreement's,
+    /// so neither writes back an old copy of the other. Taken before `accord()`, never while holding it.
+    static FICHIER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn fichier() -> std::sync::MutexGuard<'static, ()> {
+        FICHIER.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// I2: taken when a /valide call starts, given back to `retenir_accord` with its answer.
@@ -993,9 +1101,28 @@ pub(crate) mod service {
     /// I2: after every answer to /valide (login, during a connection, idle, service start), unless a stop was
     /// delivered or carried while that call was out.
     pub(crate) fn retenir_accord(r: &Reponse, generation_appel: u64) {
-        let mut a = accord();
-        if let Some(appris) = accord_a_retenir(r, generation_appel, a.0) {
-            a.1 = appris;
+        {
+            let mut a = accord();
+            if let Some(appris) = accord_a_retenir(r, generation_appel, a.0) {
+                a.1 = appris;
+            }
+        }
+        garder_accord();
+    }
+
+    /// I2, the file part: the agreement memory holds NOW goes to the file, under the file's lock, so two answers
+    /// landing together leave the later one. Written only when it differs (not every 15 minutes). A file not
+    /// trusted, or whose stop does not read, is never rewritten (`fichier_avec_accord`).
+    fn garder_accord() {
+        let _f = fichier();
+        let Some(lu) = lire_sans_clic() else {
+            return;
+        };
+        let connu = accord().1.clone();
+        if let Some(octets) = fichier_avec_accord(lu.as_deref(), connu.as_ref()) {
+            if !ecrire_sans_clic(&octets) {
+                journal("the agreement could not be kept on disk");
+            }
         }
     }
 
@@ -1192,23 +1319,33 @@ pub(crate) mod service {
     /// async task (the IPC handler runs it with `spawn_blocking`).
     pub(crate) fn arreter_permanent() -> super::ArretFait {
         let acces = crate::informatech_rotation::acces();
-        let lu = lire_sans_clic();
-        let deja = lu.as_ref().and_then(|o| o.as_deref()).and_then(|o| lire_arret(o).ok().flatten());
-        let a = deja.unwrap_or_else(|| ArretLocal {
-            arret: nouveau_numero(),
-            t: maintenant_s(),
-            empreinte: acces.as_ref().map(|(_, j)| empreinte(j)),
-        });
-        // A file that is not trusted is never rewritten: the stop then lives in memory only, for this one send.
-        let ecrit = match &lu {
-            Some(o) => ecrire_sans_clic(&avec_arret(o.as_deref(), Some(&a))),
-            None => false,
+        // Read and written under the file's lock (I2): an answer to /valide landing now cannot write back the file
+        // without this stop.
+        let (lu, a, ecrit) = {
+            let _f = fichier();
+            let lu = lire_sans_clic();
+            let deja = lu.as_ref().and_then(|o| o.as_deref()).and_then(|o| lire_arret(o).ok().flatten());
+            let a = deja.unwrap_or_else(|| ArretLocal {
+                arret: nouveau_numero(),
+                t: maintenant_s(),
+                empreinte: acces.as_ref().map(|(_, j)| empreinte(j)),
+            });
+            // A file that is not trusted is never rewritten: the stop then lives in memory only, for this one send.
+            let ecrit = match &lu {
+                Some(o) => ecrire_sans_clic(&avec_arret(o.as_deref(), Some(&a))),
+                None => false,
+            };
+            (lu, a, ecrit)
         };
         if !ecrit {
             journal("the local stop could not be written");
         }
         publier_arret(Some(&a));
-        let id = lu.flatten().and_then(|o| id_connu(&o));
+        // The agreement's id for the server's journal: the file's copy, else memory's (a file not trusted).
+        let id = lu
+            .flatten()
+            .and_then(|o| id_connu(&o))
+            .or_else(|| accord().1.as_ref().map(|s| nettoyer_au_plus(&s.id, MAX_NOM)));
         // No token yet: the stop waits for one (tour_arret), and the window says « sur cet ordinateur ».
         let livre = match &acces {
             Some((url, jeton)) => envoyer_arret_bloquant(url, jeton, &a, id.as_deref()),
@@ -1229,23 +1366,35 @@ pub(crate) mod service {
             connu.0 = connu.0.wrapping_add(1);
             connu.1 = None;
         }
-        let Some(lu) = lire_sans_clic() else {
-            journal("the local stop could not be removed: file not trusted");
-            return;
-        };
-        match lu.as_deref().map(lire_arret) {
-            Some(Ok(Some(ici))) if ici == *a => {
-                if !ecrire_sans_clic(&avec_arret(lu.as_deref(), None)) {
-                    journal("the local stop could not be removed");
-                    return;
+        let publier = {
+            let _f = fichier();
+            match lire_sans_clic() {
+                None => {
+                    journal("the local stop could not be removed: file not trusted");
+                    false
                 }
+                Some(lu) => match lu.as_deref().map(lire_arret) {
+                    // The agreement's copy goes with it (I2): it is over.
+                    Some(Ok(Some(ici))) if ici == *a => {
+                        let sans_arret = avec_arret(lu.as_deref(), None);
+                        let ok = ecrire_sans_clic(&avec_sans_clic(Some(sans_arret.as_slice()), None));
+                        if !ok {
+                            journal("the local stop could not be removed");
+                        }
+                        ok
+                    }
+                    // Already gone (absent file or no stop): only the registry value is brought in line.
+                    None | Some(Ok(None)) => true,
+                    // Another stop, or a file that does not read: left as it is.
+                    _ => false,
+                },
             }
-            // Already gone (absent file or no stop): only the registry value is brought in line.
-            None | Some(Ok(None)) => {}
-            // Another stop, or a file that does not read: left as it is.
-            _ => return,
+        };
+        if publier {
+            publier_arret(None);
         }
-        publier_arret(None);
+        // The file's copy of the agreement follows memory (None now), whatever happened to the stop above.
+        garder_accord();
     }
 
     /// I3: the rotation's client rules (https only, Windows' certificates, no redirect), 5 s for the whole call. True
