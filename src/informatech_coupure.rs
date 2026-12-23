@@ -1101,4 +1101,21 @@ mod tests {
         let ici = corps(&src, "    fn couper_ici() -> CoupeFaite {\n");
         assert!(!ici.contains("stream") && !ici.contains("ipc::"), "{ici}");
     }
+    /// Sanji's button (5f52581b, flutter/lib/desktop/pages/informatech_arret.dart): the stop window asks with this
+    /// engine's key and reads this engine's three words, each to its own state. Only `coupe` says « coupé » (Scylla's
+    /// condition 1 on `sans-reponse`); anything it does not know is « not cut ».
+    #[test]
+    fn the_stop_window_reads_the_three_words() {
+        let fenetre = source(include_str!("../flutter/lib/desktop/pages/informatech_arret.dart"));
+        assert!(fenetre.contains("mot = await bind.mainGetCommon(key: 'informatech-couper-acces');"));
+        assert!(source(include_str!("flutter_ffi.rs")).contains("} else if key == \"informatech-couper-acces\" {"));
+        let lecture = jusqua(&fenetre, "_Etape _lireCoupure(String mot) {", "\n}\n");
+        for (fait, etat) in [(CoupeFaite::Coupe, "_Etape.coupe"), (CoupeFaite::SansReponse, "_Etape.sansReponse")] {
+            assert!(lecture.contains(&format!("    case '{}':\n      return {etat};", fait.mot())), "{}", fait.mot());
+        }
+        assert!(lecture.contains(&format!("    case '{}':\n    default:\n      return _Etape.nonCoupe;", CoupeFaite::NonCoupe.mot())), "{lecture}");
+        // One word gives « coupé », and the window knows three words in all.
+        assert_eq!(lecture.matches("return _Etape.coupe;").count(), 1);
+        assert_eq!(lecture.matches("case '").count(), 3);
+    }
 }

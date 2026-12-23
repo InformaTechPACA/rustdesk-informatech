@@ -1751,6 +1751,27 @@ pub async fn informatech_couper_acces() -> crate::informatech_coupure::CoupeFait
     CoupeFaite::SansReponse
 }
 
+/// InformaTech C1 (P4, SPEC §2): the connected window's « Accès permanent jusqu'au {date} » line: the date the tray
+/// shows (dd/mm/yyyy) while a standing agreement would let a login in without a click, asked the same way. Read only.
+/// None: no standing agreement, no service, or no answer within 1 s.
+#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+pub async fn informatech_date_permanent() -> Option<String> {
+    const ATTENTE: std::time::Duration = std::time::Duration::from_secs(1);
+    let mut c = connect(1_000, "").await.ok()?;
+    c.send(&Data::InformatechPermanent(None)).await.ok()?;
+    let fin = std::time::Instant::now() + ATTENTE;
+    while let Some(reste) = fin.checked_duration_since(std::time::Instant::now()) {
+        match c.next_timeout(reste.as_millis().max(1) as u64).await {
+            Ok(Some(Data::InformatechPermanent(Some(date)))) => return date,
+            // Anything else the service sends on this pipe is not the answer.
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    None
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn get_config(name: &str) -> ResultType<Option<String>> {
     get_config_async(name, 1_000).await

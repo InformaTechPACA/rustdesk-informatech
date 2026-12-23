@@ -24,6 +24,7 @@ import '../../common/widgets/chat_page.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
+import 'informatech_arret.dart';
 
 /// Set only by this window's own close control, and only once the user has confirmed. Any other
 /// way the window can go - a session logout closing every window, the window manager, a native
@@ -81,7 +82,8 @@ class _DesktopServerPageState extends State<DesktopServerPage>
   }
 
   void onRemoveId(String id) {
-    if (tabController.state.value.tabs.isEmpty) {
+    // InformaTech C1 (P4, SPEC §1): the refusal message stays in this window; it closes it itself.
+    if (tabController.state.value.tabs.isEmpty && gFFI.serverModel.informatechRefus == null) {
       windowManager.close();
     }
   }
@@ -96,8 +98,10 @@ class _DesktopServerPageState extends State<DesktopServerPage>
       ],
       child: Consumer<ServerModel>(
         builder: (context, serverModel, child) {
+          // InformaTech C1 (P4): Gon's windows draw their own ground and border, at the window's exact size.
+          final informatech = serverModel.informatechFenetre;
           final body = Scaffold(
-            backgroundColor: Theme.of(context).colorScheme.background,
+            backgroundColor: informatech ? Colors.transparent : Theme.of(context).colorScheme.background,
             body: ConnectionManager(),
           );
           return isLinux
@@ -106,8 +110,9 @@ class _DesktopServerPageState extends State<DesktopServerPage>
                   context,
                   Container(
                     decoration: BoxDecoration(
-                        border:
-                            Border.all(color: MyTheme.color(context).border!)),
+                        border: informatech
+                            ? null
+                            : Border.all(color: MyTheme.color(context).border!)),
                     child: body,
                   ));
         },
@@ -143,7 +148,8 @@ class ConnectionManagerState extends State<ConnectionManager>
               gFFI.chatModel.showChatPage(MessageKey(client.peerId, client.id));
             });
           }
-          windowManager.setTitle(getWindowNameWithId(client.peerId));
+          // InformaTech C1 (P4, SPEC §3): the tray finds this window by its own title, never the peer's.
+          windowManager.setTitle(kInformatechTitreConnecte);
           gFFI.cmFileModel.updateCurrentClientId(client.id);
         }
       }
@@ -184,6 +190,43 @@ class ConnectionManagerState extends State<ConnectionManager>
         serverModel.cmHiddenTimer = null;
         debugPrint("CM hidden timer has been canceled");
       }
+    }
+
+    // InformaTech C1 (P4, SPEC §1): the request window instead of upstream's card, then the refusal message in the
+    // same window. The engine opens one request at a time and none during a connection (Scylla C.1).
+    final demande = serverModel.informatechDemande;
+    if (demande != null || serverModel.informatechRefus != null) {
+      return InformatechDemande(
+        key: const ValueKey('informatech-demande'),
+        cle: demande?.id,
+        verifiee: demande?.informatechVerifiee ?? serverModel.informatechRefus ?? false,
+        refus: demande == null,
+        nom: demande?.name ?? '',
+        identifiant: demande?.peerId ?? '',
+        surRefuser: () {
+          if (demande != null) serverModel.informatechRefuser(demande);
+        },
+        surAccepter: () {
+          if (demande != null) serverModel.informatechAccepter(demande);
+        },
+        surFinRefus: serverModel.informatechFinRefus,
+      );
+    }
+
+    // InformaTech C1 (P4, SPEC §2): then the pill instead of upstream's cards, until the connection ends.
+    final connexion = serverModel.informatechConnexion;
+    if (connexion != null) {
+      final nonVerifiee = serverModel.informatechNonVerifiee;
+      return InformatechPilule(
+        key: const ValueKey('informatech-pilule'),
+        verifiee: nonVerifiee ? false : connexion.informatechVerifiee,
+        // The server's name on a verified click only; a standing agreement's login has only the declared one.
+        nom: connexion.informatechVerifiee == true ? connexion.name : '',
+        depuis: serverModel.informatechDepuis(connexion),
+        pressePapiers: serverModel.clients
+            .any((c) => c.authorized && !c.disconnected && c.informatechPressePapiersClient),
+        surTerminer: () => serverModel.closeAll(),
+      );
     }
 
     return serverModel.clients.isEmpty

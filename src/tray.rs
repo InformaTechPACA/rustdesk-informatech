@@ -593,6 +593,13 @@ mod tests {
         assert!(fenetre.contains(&format!("const String kInformatechArgPersonne = '{INFORMATECH_ARG_PERSONNE}';")));
         assert!(fenetre.contains(&format!("const String kInformatechArgAPropos = '{INFORMATECH_ARG_A_PROPOS}';")));
         assert!(fenetre.contains(&format!("const String kInformatechTitreConnecte = '{INFORMATECH_TITRE_CONNECTE}';")));
+        // P4, SPEC §2: the pill asks the date the tooltip shows by this key, and reads it in the tooltip's shape.
+        let pilule = include_str!("../flutter/lib/desktop/pages/informatech_pilule.dart").replace("\r\n", "\n");
+        assert!(pilule.contains("bind.mainGetCommon(key: 'informatech-permanent')"));
+        assert!(include_str!("flutter_ffi.rs").contains("key == \"informatech-permanent\""));
+        assert!(pilule.contains("_Textes.permanent(_permanent!)"));
+        let ligne = informatech_ligne_permanent("$date");
+        assert!(fenetre.contains(&format!("static String permanent(String date) => '{ligne}';")));
         let lanceur = include_str!("../flutter/windows/runner/main.cpp");
         for arg in [INFORMATECH_ARG_ARRET, INFORMATECH_ARG_PERSONNE, INFORMATECH_ARG_A_PROPOS] {
             assert!(lanceur.contains(&format!("\"{arg}\"")), "{arg} not in the runner's white list");

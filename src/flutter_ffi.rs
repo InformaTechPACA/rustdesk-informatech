@@ -2754,6 +2754,13 @@ pub fn main_get_common(key: String) -> String {
         return crate::ipc::informatech_couper_acces().mot().to_owned();
         #[cfg(not(windows))]
         return crate::informatech_coupure::CoupeFaite::NonCoupe.mot().to_owned();
+    } else if key == "informatech-permanent" {
+        // InformaTech C1 (P4, SPEC §2): the date of the pill's « Accès permanent jusqu'au {date} » line, the one the
+        // tray shows (dd/mm/yyyy). Empty: none, or no answer. Read only; the `--cm` asks every 5 s.
+        #[cfg(windows)]
+        return crate::ipc::informatech_date_permanent().unwrap_or_default();
+        #[cfg(not(windows))]
+        return String::new();
     } else if key == "informatech-version" {
         // InformaTech C1 (P4, SPEC §1): « Version {x}, modifiée par InformaTech. » and the source link of that tag.
         return crate::common::informatech_version().unwrap_or_default().to_owned();
