@@ -425,6 +425,13 @@ pub enum Data {
     /// session); the service answers what the window then says (on disk and delivered, on disk only, not on disk).
     #[cfg(windows)]
     InformatechArretPermanent(Option<crate::informatech_acces::ArretFait>),
+    /// InformaTech C1 (P4, Scylla 9bd48435 condition 1): « Couper l'accès » in the stop window. No field, ever: the
+    /// service picks the password, the address and the token itself, so nothing from the caller reaches a write.
+    #[cfg(windows)]
+    InformatechCouper,
+    /// InformaTech C1 (P4): the service's answer to `InformatechCouper`, what the window then says.
+    #[cfg(windows)]
+    InformatechCoupeFaite(crate::informatech_coupure::CoupeFaite),
     /// InformaTech C1 (P4): the tray asks with None; the service answers Some(the last full day of the standing
     /// agreement, dd/mm/yyyy) while one would let a login in without a click, Some(None) otherwise.
     #[cfg(windows)]
@@ -1133,12 +1140,23 @@ async fn handle(data: Data, stream: &mut Connection) {
         // C1 (I3): a stop only lowers (a click again), so any local caller may ask it; nothing is read back from it.
         // P4: it waits for the server (5 s at most), off this current-thread runtime so other pipes are still served.
         // A stop that panicked or could not be run is « not written »: the window never says « arrêté » on a doubt.
+        // P4 (condition 7): under the same lock as « Couper l'accès »: a stop and a cut never run together.
         #[cfg(windows)]
         Data::InformatechArretPermanent(None) => {
-            let fait = tokio::task::spawn_blocking(crate::informatech_acces::service::arreter_permanent)
+            let fait = tokio::task::spawn_blocking(crate::informatech_coupure::service::arreter_permanent)
                 .await
                 .unwrap_or(crate::informatech_acces::ArretFait::NonEcrit);
             allow_err!(stream.send(&Data::InformatechArretPermanent(Some(fait))).await);
+        }
+        // C1 (P4, Scylla 9bd48435): « Couper l'accès ». It only lowers, as the stop does, so the same callers may
+        // ask it and nothing is read from them. It waits for the PC's own steps only (the server is told on a thread
+        // of its own), off this current-thread runtime. A cut that panicked or could not be run is « not cut ».
+        #[cfg(windows)]
+        Data::InformatechCouper => {
+            let fait = tokio::task::spawn_blocking(crate::informatech_coupure::service::couper)
+                .await
+                .unwrap_or(crate::informatech_coupure::CoupeFaite::NonCoupe);
+            allow_err!(stream.send(&Data::InformatechCoupeFaite(fait)).await);
         }
         // C1 (P4): read-only, what the tray shows; the stop file is read, nothing is written.
         #[cfg(windows)]
@@ -1700,6 +1718,31 @@ pub async fn informatech_arreter_permanent() -> crate::informatech_acces::ArretF
         }
     }
     ArretFait::NonEcrit
+}
+
+/// InformaTech C1 (P4): the stop window asks the service to cut the access, and waits for what to say. No service, no
+/// answer within 15 s, or a pipe error: « not cut ».
+#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+pub async fn informatech_couper_acces() -> crate::informatech_coupure::CoupeFaite {
+    use crate::informatech_coupure::CoupeFaite;
+    const ATTENTE: std::time::Duration = std::time::Duration::from_secs(15);
+    let Ok(mut c) = connect(1_000, "").await else {
+        return CoupeFaite::NonCoupe;
+    };
+    if c.send(&Data::InformatechCouper).await.is_err() {
+        return CoupeFaite::NonCoupe;
+    }
+    let fin = std::time::Instant::now() + ATTENTE;
+    while let Some(reste) = fin.checked_duration_since(std::time::Instant::now()) {
+        match c.next_timeout(reste.as_millis().max(1) as u64).await {
+            Ok(Some(Data::InformatechCoupeFaite(fait))) => return fait,
+            // Anything else the service sends on this pipe is not the answer.
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    CoupeFaite::NonCoupe
 }
 
 #[tokio::main(flavor = "current_thread")]

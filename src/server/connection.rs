@@ -491,6 +491,9 @@ pub struct Connection {
     /// `Drop`, which gives the place back on every way out.
     #[allow(dead_code)]
     informatech_place: Option<crate::informatech_acces::Place>,
+    /// InformaTech C1 P4: the count of « Couper l'accès » read right before this connection's password was checked.
+    /// Once it has moved, the access was cut since: this connection is closed, whatever its stage.
+    informatech_coupes: u64,
     /// InformaTech C1 (R14): Some while THIS connection's request window is open, and only then does a click count.
     informatech_fenetre: Option<InformatechFenetre>,
     /// InformaTech C1 (R12): the token the server was asked with at the login; an answer about another one never acts.
@@ -712,6 +715,7 @@ impl Connection {
             from_switch: false,
             informatech_entree: None,
             informatech_place: None,
+            informatech_coupes: 0,
             informatech_fenetre: None,
             informatech_jeton: None,
             informatech_ping_ms: 0,
@@ -1296,6 +1300,19 @@ impl Connection {
                     conn.informatech_verifier_hub();
                     if conn.informatech_remplacee() {
                         conn.on_close("informatech: replaced after a drop", false).await;
+                        break;
+                    }
+                    // InformaTech C1 P4: « Couper l'accès » on this PC. Closed at once, in or at its window (the
+                    // window is written as no answer and never counted in the pauses: nobody refused). The PC is
+                    // not locked: the person who cut is in front of it.
+                    if conn.informatech_coupee() {
+                        if conn.authorized {
+                            conn.send_close_reason_no_retry(INFORMATECH_TERMINE).await;
+                        } else {
+                            conn.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse, false).await;
+                            conn.send_login_error(INFORMATECH_TERMINE).await;
+                        }
+                        conn.on_close("informatech: the client cut the access", false).await;
                         break;
                     }
                     // InformaTech C1 (R10, R12, S-123): the access withdrawn, ended or cut, or 30 minutes of silence.
@@ -2807,6 +2824,8 @@ impl Connection {
     /// InformaTech C1 (R1): the permanent password the service set (rotation) only. Temporary, preset and 2FA paths
     /// are never accepted, whatever `verification-method` says.
     fn informatech_mot_de_passe(&mut self) -> bool {
+        // P4: read BEFORE the stored password is, so a password checked while « Couper l'accès » ran is caught.
+        self.informatech_coupes = crate::informatech_coupure::coupes();
         let (local_storage, local_salt) = Config::get_local_permanent_password_storage_and_salt();
         if !local_storage.is_empty()
             && local_permanent_password_storage_is_usable_for_auth(&local_storage, &local_salt)
@@ -2855,6 +2874,13 @@ impl Connection {
             self.send_login_error(INFORMATECH_SANS_JETON).await;
             return false;
         };
+        // P4: « Couper l'accès » was clicked while this login was on its way (its password was the old one): refused
+        // like an access that ended. The place goes back with `place`.
+        if crate::informatech_coupure::coupes() != self.informatech_coupes {
+            service::journal("login refused: the client cut the access meanwhile");
+            self.send_login_error(INFORMATECH_TERMINE).await;
+            return false;
+        }
         match entree(&reponse, service::arret_local_en_attente(), service::maintenant_ms()) {
             Entree::Refus(r) => {
                 log::info!("informatech: login refused by the server's answer: {}", r.mot());
@@ -2985,6 +3011,8 @@ impl Connection {
         };
         #[cfg(not(windows))]
         let refus = Some(crate::informatech_acces::Refus::Retire);
+        // P4: « Couper l'accès » since this login gave its password: the click is refused, whatever the server said.
+        let refus = if self.informatech_coupee() { Some(crate::informatech_acces::Refus::Couper) } else { refus };
         let f = self.informatech_fenetre.take()?;
         #[cfg(windows)]
         crate::informatech_journal::demande(&f.id, f.montree_s, crate::informatech_journal::Reponse::Acceptee, f.verifiee);
@@ -3075,6 +3103,13 @@ impl Connection {
     /// InformaTech C1 (R4): a newcomer took this connection's place after a drop.
     fn informatech_remplacee(&self) -> bool {
         self.informatech_place.as_ref().map_or(false, |p| p.vie().remplacee())
+    }
+
+    /// InformaTech C1 P4 (Scylla 9bd48435, conditions 2 and 5): the client clicked « Couper l'accès » since this
+    /// connection gave its password. True at every stage past the password: in, at its request window, or let in a
+    /// moment ago.
+    fn informatech_coupee(&self) -> bool {
+        self.informatech_place.is_some() && crate::informatech_coupure::coupes() != self.informatech_coupes
     }
 
     /// InformaTech C1 (R19, R20): checked every second while this connection's window is open. Some(text) = close

@@ -17,6 +17,10 @@ mod informatech_journal;
 /// InformaTech (C1): what a login and an open connection get from the server's `/v1/acces/valide` answer. Pure
 /// decisions, compiled and tested on any host.
 mod informatech_acces;
+/// InformaTech (C1 P4): « Couper l'accès » from the engine's own stop window: the service cuts the access on this PC
+/// (new password, connections closed, the access forgotten), then tells the server. Compiled everywhere (its rules
+/// are tested on any host); it only runs in the Windows service.
+mod informatech_coupure;
 /// InformaTech (S-098b): the service publishes whether the technician can copy from this PC's clipboard, for the
 /// client's Hub pill. Compiled everywhere (its rule is tested on any host); it only writes in the Windows service.
 mod informatech_presse_papiers;

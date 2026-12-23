@@ -2745,6 +2745,14 @@ pub fn main_get_common(key: String) -> String {
         return crate::ipc::informatech_arreter_permanent().mot().to_owned();
         #[cfg(not(windows))]
         return crate::informatech_acces::ArretFait::NonEcrit.mot().to_owned();
+    } else if key == "informatech-couper-acces" {
+        // InformaTech C1 (P4, Scylla 9bd48435): « Couper l'accès » in the stop window. An action behind a get, like
+        // the stop above: called with the async `mainGetCommon` only, it waits for the service's own steps, up to
+        // 15 s, never for the server. Answers `coupe` or `non-coupe`; elsewhere than Windows, nothing to cut.
+        #[cfg(windows)]
+        return crate::ipc::informatech_couper_acces().mot().to_owned();
+        #[cfg(not(windows))]
+        return crate::informatech_coupure::CoupeFaite::NonCoupe.mot().to_owned();
     } else if key == "informatech-version" {
         // InformaTech C1 (P4, SPEC §1): « Version {x}, modifiée par InformaTech. » and the source link of that tag.
         return crate::common::informatech_version().unwrap_or_default().to_owned();

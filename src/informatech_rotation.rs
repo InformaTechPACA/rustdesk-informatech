@@ -440,6 +440,18 @@ pub(crate) fn acces() -> Option<(String, String)> {
     regarder().1.filter(|e| !e.url.is_empty() && !e.jeton.is_empty()).map(|e| (e.url, e.jeton))
 }
 
+/// C1 P4 « Couper l'accès » (Scylla 9bd48435, condition 5): the cut makes this PC forget the access. The state file
+/// goes as `--informatech-rotation --effacer` removes it (same trust check, the one plain file); true only when this
+/// service reads no state any more: erased, never there, or not trusted. Then nothing is rotated or posted, and every
+/// login is refused for want of a token (I1).
+#[cfg(windows)]
+pub(crate) fn oublier_acces() -> bool {
+    if effacer_fichier().is_err() {
+        journal("cannot clear the state file");
+    }
+    regarder().1.is_none()
+}
+
 /// C1: this service's admin-only folder (`OPMD`), only when it and its parent pass the trust check. Never created here.
 #[cfg(windows)]
 pub(crate) fn dossier_fiable() -> Option<PathBuf> {
@@ -583,6 +595,23 @@ impl Effets for Reels {
     }
 }
 
+/// C1 P4: the loop's effects once « Couper l'accès » exists. `0`: the cut's count when this turn of the loop began.
+/// A new password is applied only if no cut came since, under the cut's lock: a rotation step in flight never puts a
+/// password of its own (one it then posts) over the cut's. Posting is unchanged.
+#[cfg(windows)]
+struct Gardes(u64);
+
+#[cfg(windows)]
+impl Effets for Gardes {
+    fn appliquer(&mut self, mot_de_passe: &str) -> bool {
+        crate::informatech_coupure::service::si_pas_coupe(self.0, || Reels.appliquer(mot_de_passe)).unwrap_or(false)
+    }
+
+    fn poster(&mut self, url: &str, jeton: &str, mot_de_passe: &str) -> Option<u16> {
+        Reels.poster(url, jeton, mot_de_passe)
+    }
+}
+
 /// One step of the state machine; returns the new state (None = cleared).
 pub(crate) fn pas(etat: Etat, action: Action, maintenant: u64, effets: &mut impl Effets) -> Option<Etat> {
     let mut e = etat;
@@ -705,7 +734,12 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
         // sent at once, then every 5 minutes.
         crate::informatech_acces::service::publier_arret_au_demarrage();
         let mut dernier_arret: Option<u64> = None;
+        // C1 P4: a cut of the client the server has not had yet is published again, only while its access is still
+        // the one this PC last had.
+        crate::informatech_coupure::service::publier_au_demarrage(regarder().1.as_ref().map(|e| e.jeton.as_str()));
         loop {
+            // C1 P4: read before the state: what this turn writes is dropped if « Couper l'accès » came meanwhile.
+            let coupes = crate::informatech_coupure::coupes();
             let n = nb_connexions();
             let t = maintenant();
             if n > 0 {
@@ -728,7 +762,17 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
             for ligne in publieur.pas(p, ecrire_cle) {
                 journal(ligne);
             }
+            // C1 P4: the client's cut is sent until the server has it, and dropped once a new opening replaced its
+            // access. With or without a state: the cut erased it.
+            crate::informatech_coupure::service::tour(lu.as_ref().map(|e| e.jeton.as_str()));
             if let Some(e) = lu {
+                // C1 P4: the client cut this very access and its state could not be erased: nothing is rotated, posted
+                // or asked for it.
+                if crate::informatech_coupure::service::acces_coupe(&e.jeton) {
+                    demarrage = false;
+                    std::thread::sleep(PAS);
+                    continue;
+                }
                 crate::informatech_acces::service::tour_arret(&e.jeton, &e.url, &mut dernier_arret);
                 let mut action = decider(&e, n, fin_derniere, t, demarrage);
                 // C1 (I1, S-123): idle only: no connection, no request window, no login in progress (the connection
@@ -770,9 +814,10 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
                     if action == Action::Tourner {
                         fin_derniere = None;
                     }
-                    match pas(e, action, t, &mut Reels) {
+                    match pas(e, action, t, &mut Gardes(coupes)) {
                         Some(nouveau) => {
-                            if ecrire(&nouveau).is_err() {
+                            // C1 P4: never written back over the state a cut erased since this turn began.
+                            if crate::informatech_coupure::service::si_pas_coupe(coupes, || ecrire(&nouveau).is_err()) == Some(true) {
                                 journal("cannot write the state file");
                             }
                         }

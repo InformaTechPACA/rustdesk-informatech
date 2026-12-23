@@ -1085,8 +1085,9 @@ pub(crate) mod service {
     /// I2: the last `sansClic` and a waiting local stop (I3), in the same admin-only folder.
     const FICHIER_SANS_CLIC: &str = "informatech-sans-clic.json";
     const TEMPORAIRE_SANS_CLIC: &str = "informatech-sans-clic.tmp";
-    /// I2a: the stop as the Hub reads it.
-    const CLE_SANS_CLIC: &str = r"SOFTWARE\InformaTech\OPMD-sans-clic";
+    /// I2a: the stop as the Hub reads it. P4: « Couper l'accès » publishes there too, under its own value names
+    /// (informatech_coupure.rs), never `etat` nor `t`.
+    pub(crate) const CLE_SANS_CLIC: &str = r"SOFTWARE\InformaTech\OPMD-sans-clic";
 
     /// I2, P4: the last agreement the server gave this service, with the count of stops delivered or carried since
     /// the start (Scylla fd1c7ffa, note 1). None = no answer since the start, or a stop since the last one. The file
@@ -1119,6 +1120,18 @@ pub(crate) mod service {
             if let Some(appris) = accord_a_retenir(r, generation_appel, a.0) {
                 a.1 = appris;
             }
+        }
+        garder_accord();
+    }
+
+    /// P4 « Couper l'accès » (Scylla 9bd48435, condition 5): the cut ends the standing agreement on this PC at once.
+    /// Memory forgets it and a call to /valide already out is ignored (as after a delivered stop); the file's copy
+    /// follows. A waiting stop stays as it is.
+    pub(crate) fn oublier_accord() {
+        {
+            let mut connu = accord();
+            connu.0 = connu.0.wrapping_add(1);
+            connu.1 = None;
         }
         garder_accord();
     }
