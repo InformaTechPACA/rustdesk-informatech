@@ -39,6 +39,12 @@ class _TextesDemande {
 /// typing under way never answers it.
 const Duration kInformatechDemandeSourde = Duration(milliseconds: 500);
 
+/// Scylla 23/12 (Argos's note, consent): a re-show that Windows keeps out of the foreground fires no focus event, and
+/// upstream shows the `--cm` again by its opacity (no show event either). So `showCmWindow` (main.dart) calls
+/// [informatechDemandeVaSeMontrer] BEFORE the window becomes visible, and the request is deaf from that moment.
+final ValueNotifier<int> informatechDemandeMontree = ValueNotifier<int>(0);
+void informatechDemandeVaSeMontrer() => informatechDemandeMontree.value++;
+
 /// Gon's table: the refusal message closes by itself after 10 s, and waits while the pointer is on it.
 const Duration kInformatechRefusDuree = Duration(seconds: 10);
 
@@ -84,6 +90,7 @@ class _InformatechDemandeState extends State<InformatechDemande> with WindowList
   void initState() {
     super.initState();
     windowManager.addListener(this);
+    informatechDemandeMontree.addListener(_surMontree);
     _rendreSourde();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // Gon's table: focus on « Refuser » at opening.
@@ -107,6 +114,7 @@ class _InformatechDemandeState extends State<InformatechDemande> with WindowList
   @override
   void dispose() {
     windowManager.removeListener(this);
+    informatechDemandeMontree.removeListener(_surMontree);
     _ecoute?.cancel();
     _minuterie?.cancel();
     _refuser.dispose();
@@ -118,6 +126,22 @@ class _InformatechDemandeState extends State<InformatechDemande> with WindowList
   void onWindowFocus() {
     if (!widget.refus) _rendreSourde();
     _placer();
+  }
+
+  /// Every other way back on screen makes it deaf again too (Scylla 23/12): restored from the taskbar, shown again
+  /// (the plugin's `show` comes only through [onWindowEvent]), and about to be shown by `showCmWindow` ([_surMontree]).
+  @override
+  void onWindowRestore() {
+    if (!widget.refus) _rendreSourde();
+  }
+
+  @override
+  void onWindowEvent(String eventName) {
+    if (eventName == 'show' && !widget.refus) _rendreSourde();
+  }
+
+  void _surMontree() {
+    if (!widget.refus) _rendreSourde();
   }
 
   void _rendreSourde() {

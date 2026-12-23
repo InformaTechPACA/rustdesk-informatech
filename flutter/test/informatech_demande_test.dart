@@ -45,6 +45,35 @@ void main() {
     }
   });
 
+  test('Scylla 23/12 (Argos): deaf again on every way back on screen, armed before the window can be seen', () {
+    final d = lire('lib/desktop/pages/informatech_demande.dart');
+    // Restored, shown (the plugin's `show` only reaches onWindowEvent), and told by showCmWindow before it shows.
+    expect(d, contains('  void onWindowRestore() {\n    if (!widget.refus) _rendreSourde();\n  }'));
+    expect(d, contains("  void onWindowEvent(String eventName) {\n    if (eventName == 'show' && !widget.refus) _rendreSourde();\n  }"));
+    expect(d, contains('  void _surMontree() {\n    if (!widget.refus) _rendreSourde();\n  }'));
+    expect(d, contains('final ValueNotifier<int> informatechDemandeMontree = ValueNotifier<int>(0);'));
+    expect(d, contains('void informatechDemandeVaSeMontrer() => informatechDemandeMontree.value++;'));
+    expect(d, contains('    windowManager.addListener(this);\n    informatechDemandeMontree.addListener(_surMontree);\n    _rendreSourde();'));
+    expect(d, contains('    windowManager.removeListener(this);\n    informatechDemandeMontree.removeListener(_surMontree);'));
+
+    // showCmWindow: told before each of its two ways of making the window visible, and nowhere else (the periodic check
+    // calls showCmWindow every 500 ms while the window is shown: arming on every call would keep it deaf for ever).
+    final m = lire('lib/main.dart');
+    final debut = m.indexOf('showCmWindow({bool isStartup = false}) async {');
+    final fin = m.indexOf('hideCmWindow({bool isStartup = false}) async {');
+    expect(debut, greaterThan(0));
+    expect(fin, greaterThan(debut));
+    final s = m.substring(debut, fin);
+    expect('informatechDemandeVaSeMontrer();'.allMatches(s).length, 2);
+    expect('informatechDemandeVaSeMontrer'.allMatches(m).length, 2);
+    final premier = s.indexOf('informatechDemandeVaSeMontrer();');
+    expect(premier, greaterThan(s.indexOf('if (isStartup) {')));
+    expect(premier, lessThan(s.indexOf('windowManager.show(),')));
+    final second = s.indexOf('informatechDemandeVaSeMontrer();', premier + 1);
+    expect(second, greaterThan(s.indexOf('if (await windowManager.getOpacity() != 1) {')));
+    expect(second, lessThan(s.indexOf('await windowManager.setOpacity(1);')));
+  });
+
   test('Gon §1: Refuser has the focus, the first 500 ms answer nothing, Esc and the cross are Refuser', () {
     final d = lire('lib/desktop/pages/informatech_demande.dart');
     expect(d, contains('const Duration kInformatechDemandeSourde = Duration(milliseconds: 500);'));

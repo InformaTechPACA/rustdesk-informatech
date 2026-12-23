@@ -332,6 +332,8 @@ showCmWindow({bool isStartup = false}) async {
         size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
     await windowManager.waitUntilReadyToShow(windowOptions, null);
     bind.mainHideDock();
+    // InformaTech C1 (P4, Scylla 23/12): the request is deaf from before it can be seen.
+    informatechDemandeVaSeMontrer();
     await Future.wait([
       windowManager.show(),
       windowManager.focus(),
@@ -346,6 +348,10 @@ showCmWindow({bool isStartup = false}) async {
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
     if (await windowManager.getOpacity() != 1) {
+      // InformaTech C1 (P4, Scylla 23/12): shown again by its opacity, which fires no show event, and Windows may keep
+      // it out of the foreground (no focus event): the request is deaf from before it can be seen. Only here, never on
+      // every call: the periodic check calls showCmWindow every 500 ms while the window is already shown.
+      informatechDemandeVaSeMontrer();
       await windowManager.setOpacity(1);
       await windowManager.focus();
       await windowManager.minimize(); //needed
