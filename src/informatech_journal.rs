@@ -366,6 +366,25 @@ pub(crate) fn sans_adresses(contenu: &[u8], maintenant: u64) -> Vec<u8> {
     sortie
 }
 
+/// S-163 (Scylla's review of 03ff45a1): the rights a DACL entry may grant only to SYSTEM, Administrators or
+/// TrustedInstaller on a level the uninstall step writes through: write or add file, append or add subfolder, write
+/// extended attributes or attributes, delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE, GENERIC_ALL.
+pub(crate) const DROITS_ECRITURE: u32 =
+    0x2 | 0x4 | 0x10 | 0x100 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
+/// SYSTEM, Administrators, TrustedInstaller, and CREATOR OWNER (an inherit-only stand-in for whoever creates a child:
+/// that child is checked on its own). Every other SID with a write right opens the level, inherit-only or not.
+const SIDS_ADMINS: [&str; 4] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "S-1-3-0"];
+
+/// S-163: whether one DACL entry lets someone other than the admins write. `ace_type` 0 = allowed, 1 = denied (never
+/// opens); any other kind is not read here = None = the level is not trusted.
+pub(crate) fn ace_ouverte(ace_type: u8, masque: u32, sid: &str) -> Option<bool> {
+    match ace_type {
+        1 => Some(false),
+        0 => Some(masque & DROITS_ECRITURE != 0 && !SIDS_ADMINS.contains(&sid)),
+        _ => None,
+    }
+}
+
 /// What an existing log holds; empty when there is no log yet. Scylla 17/11: a log that cannot be read (locked,
 /// an I/O error) or that is far too big to be ours is an ERROR, never an empty content: the caller then does not
 /// re-create the file (that would empty the client's record) and logs nothing until the next try.
@@ -571,6 +590,80 @@ mod service {
         recreer(d, &ancien, maintenant()).is_ok() && fiable(&p)
     }
 
+    /// S-163 (Scylla's review of 03ff45a1): the owner alone is not enough, a level owned by Administrators may still let
+    /// Users write (a folder another tool made under ProgramData inherits Users' « create » right). True only when the
+    /// DACL reads and no entry gives a write right to anyone but the admins (`ace_ouverte`). A NULL DACL (everyone),
+    /// an unreadable one or an entry of another kind = false.
+    pub(crate) fn dacl_fermee(p: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows::Win32::Security::{
+            AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        };
+        let chemin: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: out-pointers to locals; `sd` is freed below and `dacl` points into it.
+        let r = unsafe {
+            GetNamedSecurityInfoW(PCWSTR::from_raw(chemin.as_ptr()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(&mut dacl), None, &mut sd)
+        };
+        if r.0 != 0 || sd.0.is_null() {
+            return false;
+        }
+        let fermee = (|| {
+            if dacl.is_null() {
+                return false;
+            }
+            let mut info = ACL_SIZE_INFORMATION::default();
+            // SAFETY: `dacl` is valid while `sd` lives; `info` is a local of the asked size.
+            if unsafe {
+                GetAclInformation(dacl, &mut info as *mut _ as *mut std::ffi::c_void, std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation)
+            }
+            .is_err()
+            {
+                return false;
+            }
+            for i in 0..info.AceCount {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: index under AceCount; the ACE lives in `dacl`.
+                if unsafe { GetAce(dacl, i, &mut ace) }.is_err() || ace.is_null() {
+                    return false;
+                }
+                // SAFETY: every ACE starts with an ACE_HEADER.
+                let entete = unsafe { &*(ace as *const ACE_HEADER) };
+                let (masque, sid) = if entete.AceType <= 1 {
+                    // SAFETY: allowed and denied ACEs share ACCESS_ALLOWED_ACE's layout.
+                    let a = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                    let mut texte = PWSTR::null();
+                    let psid = PSID((&a.SidStart as *const u32) as *mut std::ffi::c_void);
+                    // SAFETY: `psid` points into the ACE; the string is LocalAlloc'ed and freed just after.
+                    if unsafe { ConvertSidToStringSidW(psid, &mut texte) }.is_err() || texte.is_null() {
+                        return false;
+                    }
+                    let sid = unsafe { texte.to_string() }.unwrap_or_default();
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(texte.0 as *mut std::ffi::c_void)));
+                    }
+                    (a.Mask, sid)
+                } else {
+                    (0, String::new())
+                };
+                if ace_ouverte(entete.AceType, masque, &sid) != Some(false) {
+                    return false;
+                }
+            }
+            true
+        })();
+        // SAFETY: `sd` was allocated by GetNamedSecurityInfoW with LocalAlloc.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        fermee
+    }
+
     /// S-163: `--informatech-fin-journal`, started by the uninstall script of `--uninstall` only (never by `install_me`,
     /// `--update` nor the kit's replacement, which asks to keep the addresses), after the service was stopped and
     /// deleted and every engine process killed, before the program folder goes. The log of a removed engine keeps its
@@ -594,6 +687,9 @@ mod service {
                 (Niveau::Fiable, Niveau::Fiable, Niveau::Fiable) => {}
                 (_, _, Niveau::Absent) => return Ok(()),
                 _ => return Err("a level is not trusted: nothing touched"),
+            }
+            if !(dacl_fermee(parent) && dacl_fermee(&d) && dacl_fermee(&p)) {
+                return Err("a level lets others write: nothing touched");
             }
             let ancien = lire(&p).map_err(|_| "the log cannot be read: nothing touched")?;
             remplacer(&d, &sans_adresses(&ancien, maintenant())).map_err(|_| "the log could not be rewritten")?;
@@ -905,6 +1001,36 @@ mod tests {
         assert!(sans_adresses(b"", maintenant).is_empty());
     }
 
+    /// S-163 (Scylla's review of 03ff45a1): only the admins may hold a write right on a level the step goes through,
+    /// inherit-only grants included; a deny never opens; an ACE kind we do not read closes nothing (untrusted).
+    #[test]
+    fn s163_only_the_admins_may_write_where_the_step_writes() {
+        const UTILISATEURS: &str = "S-1-5-32-545";
+        for admin in ["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "S-1-3-0"] {
+            assert_eq!(ace_ouverte(0, 0x1f01ff, admin), Some(false), "{admin}");
+        }
+        assert_eq!(ace_ouverte(0, 0x1200a9, UTILISATEURS), Some(false), "read and execute only");
+        for droit in [0x2, 0x4, 0x10, 0x100, 0x40, 0x1_0000, 0x4_0000, 0x8_0000, 0x4000_0000, 0x1000_0000] {
+            assert_eq!(ace_ouverte(0, droit, UTILISATEURS), Some(true), "{droit:#x}");
+            assert_eq!(ace_ouverte(0, droit, "S-1-1-0"), Some(true), "Everyone {droit:#x}");
+            assert_eq!(ace_ouverte(1, droit, UTILISATEURS), Some(false), "a deny");
+        }
+        assert_eq!(ace_ouverte(5, 0x2, "S-1-5-18"), None, "an object ACE is not read");
+        assert_eq!(ace_ouverte(9, 0, "S-1-5-18"), None, "a callback ACE is not read");
+    }
+
+    /// S-163: on Windows, a folder this test process creates (its own user holds full control) is not closed, nor is a
+    /// path that does not exist.
+    #[cfg(windows)]
+    #[test]
+    fn s163_a_folder_a_user_can_write_is_not_closed() {
+        let d = dossier_d_essai("s163-dacl");
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!super::service::dacl_fermee(&d));
+        assert!(!super::service::dacl_fermee(&d.join("absent")));
+        let _ = std::fs::remove_dir(&d);
+    }
+
     /// S-163 (Scylla 4bd1426, 156fcdc): only a real removal empties the log. `install_me` (a reinstall or an update) and
     /// the kit's replacement (`--uninstall --informatech-garder-adresses`) never do; the step runs after the service is
     /// stopped and deleted and the engine processes killed, before the program folder goes; no .msi is built.
@@ -937,6 +1063,8 @@ mod tests {
         let niveaux = place("match (niveau(parent), niveau(&d), niveau(&p)) {");
         assert!(etape.contains("(Niveau::Fiable, Niveau::Fiable, Niveau::Fiable) => {}"));
         assert!(niveaux < place("lire(&p)") && niveaux < place("remplacer(&d, &sans_adresses("));
+        let dacls = place("if !(dacl_fermee(parent) && dacl_fermee(&d) && dacl_fermee(&p)) {");
+        assert!(niveaux < dacls && dacls < place("lire(&p)"));
         assert!(place("remplacer(&d, &sans_adresses(") < place("OsStr::new(\"/setowner\")"));
         assert!(etape.contains("commande_ok(\"icacls.exe\", &[p.as_os_str(), OsStr::new(\"/setowner\"), OsStr::new(\"*S-1-5-18\"), OsStr::new(\"/L\")])"));
         let flux = include_str!("../.github/workflows/informatech-release.yml");
