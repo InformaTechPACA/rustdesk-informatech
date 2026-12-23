@@ -104,8 +104,12 @@ Future<void> main(List<String> args) async {
       default:
         break;
     }
-  } else if (args.isNotEmpty && args.first == kInformatechArgArret) {
-    // InformaTech C1 (P4): the tray's « Arrêter l'accès permanent ? », alone in its process.
+  } else if (args.isNotEmpty &&
+      (args.first == kInformatechArgArret ||
+          args.first == kInformatechArgPersonne ||
+          args.first == kInformatechArgAPropos)) {
+    // InformaTech C1 (P4): the tray's « Arrêter l'accès permanent ? », « Personne n'est connecté » and « À propos et
+    // licence », each alone in its process.
     await windowManager.ensureInitialized();
     await initEnv(kAppTypeMain);
     await runInformatechArret(args);
@@ -314,6 +318,8 @@ void runConnectionManagerScreen() async {
     await showCmWindow(isStartup: true);
   }
   setResizable(false);
+  // InformaTech C1 (P4, SPEC §3): the tray finds the connected window by this title (never shown, no title bar).
+  windowManager.setTitle(kInformatechTitreConnecte);
   // Start the uni links handler and redirect links to Native, not for Flutter.
   listenUniLinks(handleByFlutter: false);
 }

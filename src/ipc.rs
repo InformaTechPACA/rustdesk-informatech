@@ -429,6 +429,10 @@ pub enum Data {
     /// agreement, dd/mm/yyyy) while one would let a login in without a click, Some(None) otherwise.
     #[cfg(windows)]
     InformatechPermanent(Option<Option<String>>),
+    /// InformaTech C1 (P4, SPEC §3): the tray asks with None; the service answers Some((authorized connections,
+    /// whether one of them came in by a click on the NOT verified window)).
+    #[cfg(windows)]
+    InformatechConnectes(Option<(usize, bool)>),
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error
@@ -1141,6 +1145,12 @@ async fn handle(data: Data, stream: &mut Connection) {
         Data::InformatechPermanent(None) => {
             let date = crate::informatech_acces::service::date_permanent_ici();
             allow_err!(stream.send(&Data::InformatechPermanent(Some(date))).await);
+        }
+        // C1 (P4): read-only, the tray's tooltip and menu.
+        #[cfg(windows)]
+        Data::InformatechConnectes(None) => {
+            let connectes = crate::server::informatech_connectes();
+            allow_err!(stream.send(&Data::InformatechConnectes(Some(connectes))).await);
         }
         #[cfg(windows)]
         Data::ControlledSessionCount(_) => {

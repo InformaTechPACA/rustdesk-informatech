@@ -20,11 +20,68 @@ pub(crate) const INFORMATECH_ARG_EN_CONNEXION: &str = "--informatech-en-connexio
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const INFORMATECH_ARRETER: &str = "Arrêter l’accès permanent";
 
+/// P4, SPEC §3: the other entries of the menu, Styx's words (no-break space before « ? », Gon §5).
 #[cfg_attr(not(windows), allow(dead_code))]
-/// P4, SPEC §3: the tooltip's second line for a permanent access at rest. While connected the upstream line stays
-/// until the rest of §3 (« InformaTech est connecté », « Quelqu'un est connecté ») lands with its verified state.
+pub(crate) const INFORMATECH_QUI: &str = "Qui est connecté\u{a0}?";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_TERMINER: &str = "Terminer la session";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_A_PROPOS: &str = "À propos et licence";
+/// P4, SPEC §1: the « Personne n'est connecté » and « À propos et licence » windows, each in its own process
+/// (informatech_arret.dart).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_ARG_PERSONNE: &str = "--informatech-personne";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_ARG_A_PROPOS: &str = "--informatech-a-propos";
+/// P4, SPEC §2-3: the connected window's (`--cm`) title, so the tray can bring it to the front. Never shown: the
+/// window has no title bar of its own.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_TITRE_CONNECTE: &str = "InformaTech Assistance · connexion";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// P4, SPEC §3: the tooltip's second line for a permanent access at rest.
 pub(crate) fn informatech_ligne_permanent(date: &str) -> String {
     format!("Accès permanent jusqu’au {date}")
+}
+
+/// P4, SPEC §3: the tooltip's second line. `connectes`: authorized connections; `douteuse`: one of them came in by a
+/// click on the NOT verified window (then never « InformaTech », Styx); `permanent`: the date while a standing
+/// agreement would let a login in without a click. Connected wins over the permanent date (Gon's table).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn informatech_infobulle(connectes: usize, douteuse: bool, permanent: Option<&str>) -> String {
+    match (connectes, douteuse, permanent) {
+        (0, _, Some(date)) => informatech_ligne_permanent(date),
+        (0, _, None) => "Personne n’est connecté".to_owned(),
+        (_, true, _) => "Quelqu’un est connecté".to_owned(),
+        (_, false, _) => "InformaTech est connecté".to_owned(),
+    }
+}
+
+/// P4, SPEC §3: one entry of the tray's menu.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InformatechEntree {
+    Qui,
+    Terminer,
+    Arreter,
+    Separateur,
+    APropos,
+}
+
+/// P4, SPEC §3, Gon's table: Qui est connecté ? · (Terminer la session while connected) · (Arrêter l'accès
+/// permanent while one stands) · — · À propos et licence. A connection not verified has the same menu.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn informatech_menu(connecte: bool, permanent: bool) -> Vec<InformatechEntree> {
+    use InformatechEntree::*;
+    let mut v = vec![Qui];
+    if connecte {
+        v.push(Terminer);
+    }
+    if permanent {
+        v.push(Arreter);
+    }
+    v.extend([Separateur, APropos]);
+    v
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -103,34 +160,39 @@ fn make_tray() -> hbb_common::ResultType<()> {
         None
     };
     let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
+    // InformaTech C1 (P4, SPEC §3): on Windows the menu is Gon's, rebuilt on each change of state (`InformatechMenu`);
+    // upstream's « Open » and « Stop service » are not in it.
+    #[cfg(not(windows))]
     if let Some(quit_i) = &quit_i {
         tray_menu.append_items(&[&open_i, quit_i]).ok();
     } else {
         tray_menu.append_items(&[&open_i]).ok();
     }
-    // InformaTech C1 (P4): in the menu only while the service says a standing agreement would let a login in without
-    // a click (`Data::InformatechPermanent`).
     #[cfg(windows)]
-    let arret_i = MenuItem::new(INFORMATECH_ARRETER, true, None);
+    let mut informatech_menu_i = InformatechMenu::new();
+    #[cfg(windows)]
+    informatech_menu_i.appliquer(&tray_menu, false, false);
+    // `informatech_permanent`: the date while the service says a standing agreement would let a login in without a
+    // click (`Data::InformatechPermanent`). `informatech_sessions`: every connection, a request included (the stop
+    // window's extra line). `informatech_connectes`: authorized ones, and whether one is not verified.
     #[cfg(windows)]
     let mut informatech_permanent: Option<String> = None;
     #[cfg(windows)]
     let mut informatech_sessions: usize = 0;
     #[cfg(windows)]
+    let mut informatech_connectes: (usize, bool) = (0, false);
+    #[cfg(windows)]
     let mut fenetre_arret: Option<std::process::Child> = None;
-    let tooltip = |count: usize, permanent: Option<&str>| match (count, permanent) {
-        (0, Some(date)) => format!("{}\n{}", crate::get_app_name(), informatech_ligne_permanent(date)),
-        (0, None) => format!(
-            "{} {}",
-            crate::get_app_name(),
-            translate("Service is running".to_owned()),
-        ),
-        _ => format!(
-            "{} - {}\n{}",
-            crate::get_app_name(),
-            translate("Ready".to_owned()),
-            translate("{".to_string() + &format!("{count}") + "} sessions"),
-        ),
+    #[cfg(windows)]
+    let mut fenetre_personne: Option<std::process::Child> = None;
+    #[cfg(windows)]
+    let mut fenetre_a_propos: Option<std::process::Child> = None;
+    let tooltip = |connectes: usize, douteuse: bool, permanent: Option<&str>| {
+        if cfg!(windows) {
+            format!("{}\n{}", crate::get_app_name(), informatech_infobulle(connectes, douteuse, permanent))
+        } else {
+            format!("{} {}", crate::get_app_name(), translate("Service is running".to_owned()))
+        }
     };
     let mut _tray_icon: Arc<Mutex<Option<TrayIcon>>> = Default::default();
 
@@ -192,7 +254,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
             let mut builder = TrayIconBuilder::new()
                 .with_id(crate::get_app_name().to_lowercase())
                 .with_menu(Box::new(tray_menu.clone()))
-                .with_tooltip(tooltip(0, None))
+                .with_tooltip(tooltip(0, false, None))
                 .with_icon(icon.clone());
             #[cfg(target_os = "macos")]
             {
@@ -224,12 +286,26 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         if let Ok(event) = menu_channel.try_recv() {
-            // P4: one stop window at a time; a second click while it is open does nothing.
+            // P4: one window of each kind at a time; a second click while it is open does nothing.
             #[cfg(windows)]
-            if event.id == arret_i.id() {
-                let ouverte = fenetre_arret.as_mut().is_some_and(|f| matches!(f.try_wait(), Ok(None)));
-                if !ouverte {
-                    fenetre_arret = crate::run_me(informatech_args_arret(informatech_sessions)).ok();
+            if [&informatech_menu_i.qui, &informatech_menu_i.terminer, &informatech_menu_i.arret, &informatech_menu_i.a_propos]
+                .iter()
+                .any(|i| event.id == i.id())
+            {
+                let m = &informatech_menu_i;
+                if event.id == m.arret.id() {
+                    informatech_ouvrir(&mut fenetre_arret, informatech_args_arret(informatech_sessions));
+                } else if event.id == m.qui.id() {
+                    informatech_qui(informatech_connectes.0 > 0, informatech_permanent.as_deref(), &mut fenetre_personne);
+                } else if event.id == m.terminer.id() {
+                    // Off the event loop: the main IPC may take a second to answer.
+                    std::thread::spawn(|| {
+                        if let Err(e) = crate::common::informatech_close_connections() {
+                            log::warn!("informatech: « Terminer la session » from the tray not delivered: {e}");
+                        }
+                    });
+                } else if event.id == m.a_propos.id() {
+                    informatech_ouvrir(&mut fenetre_a_propos, vec![INFORMATECH_ARG_A_PROPOS]);
                 }
                 return;
             }
@@ -283,7 +359,8 @@ fn make_tray() -> hbb_common::ResultType<()> {
                         if last_click.elapsed() < std::time::Duration::from_secs(1) {
                             return;
                         }
-                        open_func();
+                        // P4, SPEC §3: a left click does what « Qui est connecté ? » does.
+                        informatech_qui(informatech_connectes.0 > 0, informatech_permanent.as_deref(), &mut fenetre_personne);
                         last_click = std::time::Instant::now();
                     }
                 }
@@ -296,33 +373,100 @@ fn make_tray() -> hbb_common::ResultType<()> {
             match data {
                 Data::ControlledSessionCount(count) => {
                     informatech_sessions = count;
-                    _tray_icon
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .map(|t| t.set_tooltip(Some(tooltip(count, informatech_permanent.as_deref()))));
                 }
                 Data::InformatechPermanent(Some(date)) => {
-                    match (informatech_permanent.is_some(), date.is_some()) {
-                        (false, true) => {
-                            tray_menu.append(&arret_i).ok();
-                        }
-                        (true, false) => {
-                            tray_menu.remove(&arret_i).ok();
-                        }
-                        _ => {}
-                    }
                     informatech_permanent = date;
-                    _tray_icon
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .map(|t| t.set_tooltip(Some(tooltip(informatech_sessions, informatech_permanent.as_deref()))));
+                }
+                Data::InformatechConnectes(Some(c)) => {
+                    informatech_connectes = c;
                 }
                 _ => {}
             }
+            // P4, SPEC §3: menu and tooltip follow every change (only changes are passed on).
+            informatech_menu_i.appliquer(&tray_menu, informatech_connectes.0 > 0, informatech_permanent.is_some());
+            let (n, douteuse) = informatech_connectes;
+            _tray_icon
+                .lock()
+                .unwrap()
+                .as_mut()
+                .map(|t| t.set_tooltip(Some(tooltip(n, douteuse, informatech_permanent.as_deref()))));
         }
     });
+}
+
+/// P4, SPEC §3: the tray's own entries, put back in Gon's order on each change of state.
+#[cfg(windows)]
+struct InformatechMenu {
+    qui: tray_icon::menu::MenuItem,
+    terminer: tray_icon::menu::MenuItem,
+    arret: tray_icon::menu::MenuItem,
+    separateur: tray_icon::menu::PredefinedMenuItem,
+    a_propos: tray_icon::menu::MenuItem,
+    etat: Option<(bool, bool)>,
+}
+
+#[cfg(windows)]
+impl InformatechMenu {
+    fn new() -> Self {
+        use tray_icon::menu::{MenuItem, PredefinedMenuItem};
+        Self {
+            qui: MenuItem::new(INFORMATECH_QUI, true, None),
+            terminer: MenuItem::new(INFORMATECH_TERMINER, true, None),
+            arret: MenuItem::new(INFORMATECH_ARRETER, true, None),
+            separateur: PredefinedMenuItem::separator(),
+            a_propos: MenuItem::new(INFORMATECH_A_PROPOS, true, None),
+            etat: None,
+        }
+    }
+
+    /// Every entry out, then those of `informatech_menu` in its order. Nothing done if the state did not change.
+    fn appliquer(&mut self, menu: &tray_icon::menu::Menu, connecte: bool, permanent: bool) {
+        use tray_icon::menu::IsMenuItem;
+        if self.etat == Some((connecte, permanent)) {
+            return;
+        }
+        self.etat = Some((connecte, permanent));
+        let tous: [&dyn IsMenuItem; 5] = [&self.qui, &self.terminer, &self.arret, &self.separateur, &self.a_propos];
+        for item in tous {
+            menu.remove(item).ok();
+        }
+        for entree in informatech_menu(connecte, permanent) {
+            let item: &dyn IsMenuItem = match entree {
+                InformatechEntree::Qui => &self.qui,
+                InformatechEntree::Terminer => &self.terminer,
+                InformatechEntree::Arreter => &self.arret,
+                InformatechEntree::Separateur => &self.separateur,
+                InformatechEntree::APropos => &self.a_propos,
+            };
+            menu.append(item).ok();
+        }
+    }
+}
+
+/// P4: opens one of our windows in its own process, unless the last one opened is still there.
+#[cfg(windows)]
+fn informatech_ouvrir(fenetre: &mut Option<std::process::Child>, args: Vec<&str>) {
+    let ouverte = fenetre.as_mut().is_some_and(|f| matches!(f.try_wait(), Ok(None)));
+    if !ouverte {
+        *fenetre = crate::run_me(args).ok();
+    }
+}
+
+/// P4, SPEC §3: « Qui est connecté ? » and a left click. Connected: the connected window to the front, full size (it
+/// grows back when it takes the focus). Otherwise: « Personne n'est connecté ». Connected but no such window: nothing
+/// shown, never « Personne » (the line would be false).
+#[cfg(windows)]
+fn informatech_qui(connecte: bool, permanent: Option<&str>, fenetre_personne: &mut Option<std::process::Child>) {
+    if connecte {
+        if !crate::platform::windows::informatech_premier_plan(INFORMATECH_TITRE_CONNECTE) {
+            log::warn!("informatech: connected, but the connected window was not found");
+        }
+        return;
+    }
+    // Board 6: with a standing agreement, its date under « Personne n'est connecté ».
+    let mut args = vec![INFORMATECH_ARG_PERSONNE];
+    args.extend(permanent);
+    informatech_ouvrir(fenetre_personne, args);
 }
 
 #[cfg(windows)]
@@ -331,6 +475,7 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
     let mut last_count = 0;
     // InformaTech C1 (P4): asked every 5 s; only a change is passed on.
     let mut dernier_permanent: Option<Option<String>> = None;
+    let mut derniers_connectes: Option<(usize, bool)> = None;
     let mut tour: u32 = 0;
     loop {
         if let Ok(mut c) = crate::ipc::connect(1000, "").await {
@@ -356,12 +501,20 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
                                     sender.send(Data::InformatechPermanent(Some(date))).ok();
                                 }
                             }
+                            Ok(Some(Data::InformatechConnectes(Some(c)))) => {
+                                if derniers_connectes != Some(c) {
+                                    derniers_connectes = Some(c);
+                                    sender.send(Data::InformatechConnectes(Some(c))).ok();
+                                }
+                            }
                             _ => {}
                         }
                     }
 
                     _ = timer.tick() => {
                         c.send(&Data::ControlledSessionCount(0)).await.ok();
+                        // P4, SPEC §3: asked every second like the count, so the tooltip follows a click at once.
+                        c.send(&Data::InformatechConnectes(None)).await.ok();
                         if tour % 5 == 0 {
                             c.send(&Data::InformatechPermanent(None)).await.ok();
                         }
@@ -408,5 +561,41 @@ mod tests {
         assert!(fenetre.contains(&format!("const String kInformatechArgEnConnexion = '{INFORMATECH_ARG_EN_CONNEXION}';")));
         assert_eq!(INFORMATECH_ARRETER, "Arrêter l’accès permanent");
         assert_eq!(informatech_ligne_permanent("31/01/2027"), "Accès permanent jusqu’au 31/01/2027");
+    }
+
+    /// P4, SPEC §3: Gon's table of tooltips and menus, row by row.
+    #[test]
+    fn informatech_p4_the_tray_follows_gons_table() {
+        use InformatechEntree::*;
+        // At rest.
+        assert_eq!(informatech_infobulle(0, false, None), "Personne n’est connecté");
+        assert_eq!(informatech_menu(false, false), vec![Qui, Separateur, APropos]);
+        // Connected (verified).
+        assert_eq!(informatech_infobulle(1, false, None), "InformaTech est connecté");
+        assert_eq!(informatech_menu(true, false), vec![Qui, Terminer, Separateur, APropos]);
+        // Permanent, at rest.
+        assert_eq!(informatech_infobulle(0, false, Some("31/01/2027")), "Accès permanent jusqu’au 31/01/2027");
+        assert_eq!(informatech_menu(false, true), vec![Qui, Arreter, Separateur, APropos]);
+        // Permanent and connected: the connection wins in the tooltip.
+        assert_eq!(informatech_infobulle(2, false, Some("31/01/2027")), "InformaTech est connecté");
+        assert_eq!(informatech_menu(true, true), vec![Qui, Terminer, Arreter, Separateur, APropos]);
+        // A connection not verified: never « InformaTech », whatever else stands.
+        assert_eq!(informatech_infobulle(1, true, None), "Quelqu’un est connecté");
+        assert_eq!(informatech_infobulle(2, true, Some("31/01/2027")), "Quelqu’un est connecté");
+        // Nobody connected: a stale « not verified » flag says nothing.
+        assert_eq!(informatech_infobulle(0, true, None), "Personne n’est connecté");
+        assert_eq!(INFORMATECH_QUI, "Qui est connecté\u{a0}?");
+        assert_eq!(INFORMATECH_TERMINER, "Terminer la session");
+        assert_eq!(INFORMATECH_A_PROPOS, "À propos et licence");
+        // The windows' arguments and the connected window's title are the same strings on the Flutter side, and the
+        // runner lets each start its own process.
+        let fenetre = include_str!("../flutter/lib/desktop/pages/informatech_arret.dart").replace("\r\n", "\n");
+        assert!(fenetre.contains(&format!("const String kInformatechArgPersonne = '{INFORMATECH_ARG_PERSONNE}';")));
+        assert!(fenetre.contains(&format!("const String kInformatechArgAPropos = '{INFORMATECH_ARG_A_PROPOS}';")));
+        assert!(fenetre.contains(&format!("const String kInformatechTitreConnecte = '{INFORMATECH_TITRE_CONNECTE}';")));
+        let lanceur = include_str!("../flutter/windows/runner/main.cpp");
+        for arg in [INFORMATECH_ARG_ARRET, INFORMATECH_ARG_PERSONNE, INFORMATECH_ARG_A_PROPOS] {
+            assert!(lanceur.contains(&format!("\"{arg}\"")), "{arg} not in the runner's white list");
+        }
     }
 }

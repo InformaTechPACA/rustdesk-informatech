@@ -12,6 +12,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../models/platform_model.dart';
@@ -21,6 +22,20 @@ const String kInformatechArgArret = '--informatech-arret';
 
 /// Added by the tray while a connection is open: one more paragraph (Styx 21/12).
 const String kInformatechArgEnConnexion = '--informatech-en-connexion';
+
+/// P4, SPEC §1 and §3: « Qui est connecté ? » with nobody connected, then the permanent date if one stands
+/// (dd/mm/yyyy, a second argument from the tray).
+const String kInformatechArgPersonne = '--informatech-personne';
+
+/// P4, SPEC §1: « À propos et licence ».
+const String kInformatechArgAPropos = '--informatech-a-propos';
+
+/// P4, SPEC §2-3: the connected window's (`--cm`) title, never shown; the tray finds the window by it
+/// (src/tray.rs `INFORMATECH_TITRE_CONNECTE`).
+const String kInformatechTitreConnecte = 'InformaTech Assistance · connexion';
+
+/// The public fork (Styx: the source of the installed version, its tag `opmd-v{x}`).
+const String _depot = 'https://github.com/InformaTechPACA/rustdesk-informatech';
 
 const String _nbsp = '\u00A0';
 
@@ -41,6 +56,12 @@ class _Textes {
   static const nonEcritCorps =
       'InformaTech pourrait encore se connecter à cet ordinateur sans votre clic. Pour l’empêcher, coupez l’accès à distance.';
   static const fermer = 'Fermer';
+  static const personne = 'Personne n’est connecté';
+  static String permanent(String date) => 'Accès permanent jusqu’au $date';
+  static String version(String v) => 'Version $v, modifiée par InformaTech.';
+  static const base = 'Basé sur RustDesk © Purslane Tech Pte. Ltd., licence AGPL-3.0.';
+  static const source = 'Code source$_nbsp:';
+  static const affiliation = 'InformaTech n’est ni affilié à RustDesk ni soutenu par lui.';
 }
 
 /// Gon's §4 tokens, light (`particuliers`) and dark (`pro`). Windows's app theme decides, live.
@@ -156,6 +177,40 @@ _Etape _lire(String mot) {
 Future<void> runInformatechArret(List<String> args) async {
   final enConnexion = args.contains(kInformatechArgEnConnexion);
   await windowManager.ensureInitialized();
+  if (args.first == kInformatechArgPersonne || args.first == kInformatechArgAPropos) {
+    final apropos = args.first == kInformatechArgAPropos;
+    // A date only in the tray's own shape: anything else is not shown.
+    final date = !apropos && args.length > 1 && RegExp(r'^\d{2}/\d{2}/\d{4}$').hasMatch(args[1]) ? args[1] : null;
+    String version = '';
+    if (apropos) {
+      try {
+        version = await bind.mainGetCommon(key: 'informatech-version');
+      } catch (_) {}
+      if (!RegExp(r'^\d+\.\d+\.\d+$').hasMatch(version)) version = '';
+    }
+    runApp(MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: _Textes.barre,
+      theme: ThemeData(fontFamily: 'Poppins', fontFamilyFallback: const ['Segoe UI']),
+      home: _FenetreInfo(apropos: apropos, date: date, version: version),
+    ));
+    await windowManager.waitUntilReadyToShow(
+        const WindowOptions(
+          size: Size(480, 160),
+          center: true,
+          alwaysOnTop: true,
+          skipTaskbar: false,
+          title: _Textes.barre,
+          titleBarStyle: TitleBarStyle.hidden,
+        ), () async {
+      await windowManager.setResizable(false);
+      await windowManager.setMinimizable(false);
+      await windowManager.setMaximizable(false);
+      await windowManager.show();
+      await windowManager.focus();
+    });
+    return;
+  }
   const options = WindowOptions(
     size: Size(480, 220),
     center: true,
@@ -480,6 +535,225 @@ class _FenetreState extends State<_Fenetre> {
           ],
         ],
       ),
+    );
+  }
+}
+
+/// P4, SPEC §1 (board 6): « Personne n'est connecté » (tile monitor-smartphone, then the permanent date if one stands)
+/// and « À propos et licence » (the app icon 48, no tile; focus on the link). No button; Esc and the cross close;
+/// never closes by itself.
+class _FenetreInfo extends StatefulWidget {
+  final bool apropos;
+  final String? date;
+  final String version;
+  const _FenetreInfo({required this.apropos, required this.date, required this.version});
+
+  @override
+  State<_FenetreInfo> createState() => _FenetreInfoState();
+}
+
+class _FenetreInfoState extends State<_FenetreInfo> {
+  final _cle = GlobalKey();
+  final _lien = FocusNode(debugLabel: 'lien');
+  bool _focusLien = false;
+
+  /// The tag of this version, or the fork itself on a build without our version (a dev build).
+  String get _adresse => widget.version.isEmpty ? _depot : '$_depot/tree/opmd-v${widget.version}';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (widget.apropos) _lien.requestFocus();
+      final boite = _cle.currentContext?.findRenderObject() as RenderBox?;
+      if (boite == null || !boite.hasSize) return;
+      await windowManager.setSize(Size(480, boite.size.height));
+      await windowManager.center();
+    });
+  }
+
+  @override
+  void dispose() {
+    _lien.dispose();
+    super.dispose();
+  }
+
+  Future<void> _fermer() async {
+    await windowManager.close();
+    exit(0);
+  }
+
+  Future<void> _ouvrirLien() async {
+    try {
+      await launchUrl(Uri.parse(_adresse));
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = _Couleurs.de(context);
+    final sombre = MediaQuery.platformBrightnessOf(context) == Brightness.dark;
+    // Gon §4 `lien`; high contrast: the text colour.
+    final lienC = MediaQuery.highContrastOf(context)
+        ? c.texte
+        : (sombre ? const Color(0xFF4CC9F0) : const Color(0xFF433DDB));
+    final paragraphe = TextStyle(fontSize: 14, height: 21 / 14, color: c.texte2);
+    final titre = widget.apropos ? _Textes.barre : _Textes.personne;
+    return Shortcuts(
+      shortcuts: const {SingleActivator(LogicalKeyboardKey.escape): DismissIntent()},
+      child: Actions(
+        actions: {DismissIntent: CallbackAction<DismissIntent>(onInvoke: (_) {
+          _fermer();
+          return null;
+        })},
+        child: Material(
+          color: Colors.transparent,
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Container(
+              key: _cle,
+              width: 480,
+              decoration: BoxDecoration(
+                color: c.surface,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.traitFort),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Semantics(
+                scopesRoute: true,
+                namesRoute: true,
+                explicitChildNodes: true,
+                label: titre,
+                child: FocusTraversalGroup(
+                  policy: OrderedTraversalPolicy(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _barreInfo(c),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(26, 22, 26, 22),
+                        child: widget.apropos ? _corpsAPropos(c, paragraphe, lienC) : _corpsPersonne(c, paragraphe),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _barreInfo(_Couleurs c) {
+    return DragToMoveArea(
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 13),
+        decoration: BoxDecoration(color: c.fond, border: Border(bottom: BorderSide(color: c.trait))),
+        child: Row(children: [
+          SvgPicture.asset('assets/informatech-assistance.svg', width: 16, height: 16),
+          const SizedBox(width: 9),
+          Text(_Textes.barre, style: TextStyle(fontSize: 12, color: c.texte2)),
+          const Spacer(),
+          FocusTraversalOrder(
+            order: const NumericFocusOrder(2),
+            child: _Croix(couleur: c.texte2, focus: c.focus, surAppui: _fermer),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  TextStyle _styleTitre(_Couleurs c) =>
+      TextStyle(fontSize: 20, height: 26 / 20, fontWeight: FontWeight.w600, color: c.titre);
+
+  Widget _corpsPersonne(_Couleurs c, TextStyle paragraphe) {
+    return Row(children: [
+      Container(
+        width: 48,
+        height: 48,
+        decoration: BoxDecoration(color: c.surfaceActive, borderRadius: BorderRadius.circular(14)),
+        alignment: Alignment.center,
+        child: SvgPicture.asset(
+          'assets/lucide-monitor-smartphone.svg',
+          width: 24,
+          height: 24,
+          colorFilter: ColorFilter.mode(c.accent, BlendMode.srcIn),
+        ),
+      ),
+      const SizedBox(width: 14),
+      Expanded(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(_Textes.personne, style: _styleTitre(c)),
+            if (widget.date != null) ...[
+              const SizedBox(height: 3),
+              Text(_Textes.permanent(widget.date!), style: paragraphe),
+            ],
+          ],
+        ),
+      ),
+    ]);
+  }
+
+  Widget _corpsAPropos(_Couleurs c, TextStyle paragraphe, Color lienC) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(children: [
+          SvgPicture.asset('assets/informatech-assistance.svg', width: 48, height: 48),
+          const SizedBox(width: 14),
+          Expanded(child: Text(_Textes.barre, style: _styleTitre(c))),
+        ]),
+        const SizedBox(height: 18),
+        if (widget.version.isNotEmpty) ...[
+          Text(_Textes.version(widget.version), style: paragraphe.copyWith(color: c.texte)),
+          const SizedBox(height: 12),
+        ],
+        Text(_Textes.base, style: widget.version.isEmpty ? paragraphe.copyWith(color: c.texte) : paragraphe),
+        const SizedBox(height: 12),
+        Text(_Textes.source, style: paragraphe),
+        FocusTraversalOrder(
+          order: const NumericFocusOrder(1),
+          child: Semantics(
+            link: true,
+            label: _adresse,
+            excludeSemantics: true,
+            child: FocusableActionDetector(
+              focusNode: _lien,
+              onShowFocusHighlight: (v) => setState(() => _focusLien = v),
+              mouseCursor: SystemMouseCursors.click,
+              shortcuts: const {SingleActivator(LogicalKeyboardKey.enter): ActivateIntent()},
+              actions: {
+                ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+                  _ouvrirLien();
+                  return null;
+                }),
+              },
+              child: GestureDetector(
+                onTap: _ouvrirLien,
+                child: Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(color: _focusLien ? c.focus : Colors.transparent, width: 2),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    _adresse.replaceFirst('https://', ''),
+                    style: paragraphe.copyWith(color: lienC, decoration: TextDecoration.underline, decorationColor: lienC),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(_Textes.affiliation, style: paragraphe),
+      ],
     );
   }
 }

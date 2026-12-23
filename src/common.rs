@@ -2991,6 +2991,20 @@ pub(crate) fn apply_informatech_defaults() {
     }
 }
 
+/// InformaTech C1 (P4, SPEC §1): our version as the build set it (`OPMD_VERSION`: the tag in the release workflow,
+/// `-Version` in 03-compiler.ps1; the same value I2b writes in PrivateBuild), X.Y.Z digits only. None on a build
+/// without it (a dev build): « À propos » then shows no version line and links to the fork itself.
+pub fn informatech_version() -> Option<&'static str> {
+    informatech_version_lue(option_env!("OPMD_VERSION"))
+}
+
+fn informatech_version_lue(v: Option<&'static str>) -> Option<&'static str> {
+    let v = v?;
+    let parties: Vec<&str> = v.split('.').collect();
+    let ok = parties.len() == 3 && parties.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    ok.then_some(v)
+}
+
 /// InformaTech: `--close-connections`, used by the hub's « Terminer la session » on the client's PC. Killing the
 /// --cm window is not enough (the OPMD trial of 16/10 showed --server respawning it while the connection lived on).
 /// Asks the --server process over the main IPC to close: it ends every incoming connection and exits, and the
@@ -3885,6 +3899,17 @@ mod tests {
         for attendu in ["\"OriginalFilename\", \"InformaTech.exe\"", "\"ProductName\", \"InformaTech Assistance\"", "basé sur RustDesk"] {
             assert!(rc.contains(attendu), "{attendu} missing in Runner.rc");
         }
+    }
+
+    /// InformaTech C1 (P4, SPEC §1): « À propos » shows our version only in the shape I2b writes (X.Y.Z, digits).
+    #[test]
+    fn informatech_p4_the_about_window_reads_our_version() {
+        assert_eq!(informatech_version_lue(Some("0.1.99")), Some("0.1.99"));
+        assert_eq!(informatech_version_lue(Some("0.1.10")), Some("0.1.10"));
+        for v in ["", "0.1", "0.1.6.1", "0.1.6-rc1", "v0.1.6", "0..6", "1.4.5 ", "0.1.x"] {
+            assert_eq!(informatech_version_lue(Some(v)), None, "{v:?}");
+        }
+        assert_eq!(informatech_version_lue(None), None);
     }
 
     #[test]

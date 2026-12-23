@@ -183,6 +183,28 @@ async fn login_deadline(authorized: bool, started: Instant) {
     time::sleep_until(started + LOGIN_GRACE).await
 }
 
+/// InformaTech C1 (P4, SPEC §3): connections let in by a click on the NOT verified window. The tray's tooltip says
+/// « Quelqu'un est connecté » while one of them is authorized, « InformaTech est connecté » otherwise.
+static INFORMATECH_NON_VERIFIEES: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+fn informatech_noter_non_verifiee(id: i32) {
+    let mut v = INFORMATECH_NON_VERIFIEES.lock().unwrap_or_else(|e| e.into_inner());
+    if !v.contains(&id) {
+        v.push(id);
+    }
+}
+
+/// InformaTech C1 (P4, SPEC §3): (authorized connections, whether one of them came in without being verified).
+/// Ids of connections that ended are dropped here, so the list never grows. Locks taken one at a time.
+pub fn informatech_connectes() -> (usize, bool) {
+    let vivantes = ALIVE_CONNS.lock().unwrap().clone();
+    let autorisees: Vec<i32> = AUTHED_CONNS.lock().unwrap().iter().map(|c| c.conn_id).collect();
+    let mut v = INFORMATECH_NON_VERIFIEES.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|id| vivantes.contains(id));
+    let douteuse = v.iter().any(|id| autorisees.contains(id));
+    (autorisees.len(), douteuse)
+}
+
 lazy_static::lazy_static! {
     // Connections between accept and authorization, oldest first; see admit_unauthorized.
     static ref UNAUTHORIZED_CONNS: Mutex<Vec<(i32, IpAddr, Arc<UnauthorizedShared>)>> = Default::default();
@@ -2970,6 +2992,9 @@ impl Connection {
             log::info!("informatech: click refused, the access ended meanwhile: {}", r.mot());
             self.send_login_error(INFORMATECH_TERMINE).await;
             return Some(false);
+        }
+        if !f.verifiee {
+            informatech_noter_non_verifiee(self.inner.id);
         }
         self.informatech_entree = Some((f.id, crate::informatech_journal::Mode::Clic));
         Some(true)

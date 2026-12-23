@@ -644,7 +644,7 @@ mod tests {
         // The tray's argument opens that window in its own process, never as a link to the main window.
         assert!(fenetre.contains("const String kInformatechArgArret = '--informatech-arret';"));
         let lanceur = include_str!("../flutter/windows/runner/main.cpp");
-        assert!(lanceur.contains(r#"{"--install", "--cm", "--informatech-arret"}"#));
+        assert!(lanceur.contains(r#"{"--install", "--cm", "--informatech-arret", "--informatech-personne", "--informatech-a-propos"}"#));
         let principal = include_str!("../flutter/lib/main.dart");
         assert!(principal.contains("args.first == kInformatechArgArret"));
     }

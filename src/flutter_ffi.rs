@@ -2745,6 +2745,9 @@ pub fn main_get_common(key: String) -> String {
         return crate::ipc::informatech_arreter_permanent().mot().to_owned();
         #[cfg(not(windows))]
         return crate::informatech_acces::ArretFait::NonEcrit.mot().to_owned();
+    } else if key == "informatech-version" {
+        // InformaTech C1 (P4, SPEC §1): « Version {x}, modifiée par InformaTech. » and the source link of that tag.
+        return crate::common::informatech_version().unwrap_or_default().to_owned();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

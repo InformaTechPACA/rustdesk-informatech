@@ -2799,6 +2799,22 @@ fn set_process_rdp_window_title(process_id: DWORD, name: &str) -> io::Result<()>
     Ok(())
 }
 
+/// InformaTech C1 (P4, SPEC §3): « Qui est connecté ? » and a left click on the tray bring the connected window to
+/// the front (the `--cm` process, titled `INFORMATECH_TITRE_CONNECTE`). False: no such window.
+pub fn informatech_premier_plan(titre: &str) -> bool {
+    unsafe {
+        let classe = wide_string("FLUTTER_RUNNER_WIN32_WINDOW");
+        let nom = wide_string(titre);
+        let window = FindWindowW(classe.as_ptr(), nom.as_ptr());
+        if window.is_null() {
+            return false;
+        }
+        ShowWindow(window, SW_NORMAL);
+        SetForegroundWindow(window);
+    }
+    true
+}
+
 /// send message to currently shown window
 pub fn send_message_to_hnwd(
     class_name: &str,
