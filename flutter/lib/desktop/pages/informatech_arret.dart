@@ -52,6 +52,9 @@ class _Textes {
   // The break before « sur cet ordinateur » is Gon's (board 5).
   static const arreteIci = 'Accès permanent arrêté\nsur cet ordinateur';
   static const arreteIciCorps = 'InformaTech sera prévenu dès que la connexion Internet revient.';
+  // No token to send the stop with (Styx 23/12): Internet may be up, so never the sentence above.
+  static const arreteIciSansJetonCorps =
+      'InformaTech en sera prévenu la prochaine fois qu’il voudra se connecter à cet ordinateur.';
   static const nonEcrit = 'L’accès permanent n’a pas pu être arrêté';
   static const nonEcritCorps =
       'InformaTech pourrait encore se connecter à cet ordinateur sans votre clic. Pour l’empêcher, coupez l’accès à distance.';
@@ -157,7 +160,7 @@ class _Couleurs {
   }
 }
 
-enum _Etape { question, enCours, arrete, arreteIci, nonEcrit }
+enum _Etape { question, enCours, arrete, arreteIci, arreteIciSansJeton, nonEcrit }
 
 /// The service's word (src/informatech_acces.rs `ArretFait::mot`). Anything else, an empty or error answer included,
 /// is « not written »: the window never says « arrêté » on a doubt.
@@ -167,6 +170,8 @@ _Etape _lire(String mot) {
       return _Etape.arrete;
     case 'arrete-ici':
       return _Etape.arreteIci;
+    case 'arrete-ici-sans-jeton':
+      return _Etape.arreteIciSansJeton;
     case 'non-ecrit':
     default:
       return _Etape.nonEcrit;
@@ -297,7 +302,7 @@ class _FenetreState extends State<_Fenetre> {
     _minuterie?.cancel();
     final Duration? delai = switch (_etape) {
       _Etape.arrete => const Duration(seconds: 10),
-      _Etape.arreteIci => const Duration(seconds: 20),
+      _Etape.arreteIci || _Etape.arreteIciSansJeton => const Duration(seconds: 20),
       _ => null,
     };
     if (delai == null || _survol) return;
@@ -335,7 +340,7 @@ class _FenetreState extends State<_Fenetre> {
     final titre = switch (_etape) {
       _Etape.question || _Etape.enCours => _Textes.question,
       _Etape.arrete => _Textes.arrete,
-      _Etape.arreteIci => _Textes.arreteIci,
+      _Etape.arreteIci || _Etape.arreteIciSansJeton => _Textes.arreteIci,
       _Etape.nonEcrit => _Textes.nonEcrit,
     };
     return Shortcuts(
@@ -490,6 +495,7 @@ class _FenetreState extends State<_Fenetre> {
     final nonEcrit = _etape == _Etape.nonEcrit;
     final corps = switch (_etape) {
       _Etape.arreteIci => _Textes.arreteIciCorps,
+      _Etape.arreteIciSansJeton => _Textes.arreteIciSansJetonCorps,
       _Etape.nonEcrit => _Textes.nonEcritCorps,
       _ => null,
     };

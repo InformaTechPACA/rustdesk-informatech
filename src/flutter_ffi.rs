@@ -2740,7 +2740,7 @@ pub fn main_get_common(key: String) -> String {
     } else if key == "informatech-arreter-permanent" {
         // InformaTech C1 (I3, P4): « Arrêter » in the stop window. An action behind a get: the window needs the answer
         // (what to say next), and set_common returns nothing. Called with the async `mainGetCommon` only: it waits for
-        // the service, up to 15 s. Answers `arrete`, `arrete-ici` or `non-ecrit`; elsewhere than Windows, nothing to stop.
+        // the service, up to 15 s. Answers `arrete`, `arrete-ici`, `arrete-ici-sans-jeton` or `non-ecrit`; elsewhere than Windows, nothing to stop.
         #[cfg(windows)]
         return crate::ipc::informatech_arreter_permanent().mot().to_owned();
         #[cfg(not(windows))]

@@ -412,21 +412,26 @@ pub(crate) fn arret_confirme(statut: Option<u16>) -> bool {
 pub enum ArretFait {
     /// On disk, and the server answered 204: « Accès permanent arrêté ».
     Arrete,
-    /// On disk, the server not reached (or no token yet): « Accès permanent arrêté sur cet ordinateur. InformaTech
-    /// sera prévenu dès que la connexion Internet revient. » The local stop holds without the server (Scylla 20/12).
+    /// On disk, the server not reached: « Accès permanent arrêté sur cet ordinateur. InformaTech sera prévenu dès que
+    /// la connexion Internet revient. » The local stop holds without the server (Scylla 20/12).
     ArreteIci,
+    /// On disk, and the engine holds no token to send it with: it waits for the next opening (I3). Same title, Styx's
+    /// body of 23/12: « InformaTech en sera prévenu la prochaine fois qu'il voudra se connecter à cet ordinateur. »
+    /// (Internet may be up: never « dès que la connexion Internet revient » here.)
+    ArreteIciSansJeton,
     /// Not on disk, whatever the server said, or the service could not be asked: « L'accès permanent n'a pas pu être
     /// arrêté ». « Pourrait » in its sentence stays true either way (Styx).
     NonEcrit,
 }
 
 /// I3, P4: the disk decides first. A 204 without the disk still reads « not stopped »: nothing on this PC holds the
-/// stop, and Styx's « pourrait » stays true.
-pub(crate) fn arret_fait(ecrit: bool, livre: bool) -> ArretFait {
-    match (ecrit, livre) {
-        (false, _) => ArretFait::NonEcrit,
-        (true, true) => ArretFait::Arrete,
-        (true, false) => ArretFait::ArreteIci,
+/// stop, and Styx's « pourrait » stays true. `jeton`: the engine held a token to send the stop with.
+pub(crate) fn arret_fait(ecrit: bool, livre: bool, jeton: bool) -> ArretFait {
+    match (ecrit, livre, jeton) {
+        (false, _, _) => ArretFait::NonEcrit,
+        (true, true, _) => ArretFait::Arrete,
+        (true, false, true) => ArretFait::ArreteIci,
+        (true, false, false) => ArretFait::ArreteIciSansJeton,
     }
 }
 
@@ -438,6 +443,7 @@ impl ArretFait {
         match self {
             ArretFait::Arrete => "arrete",
             ArretFait::ArreteIci => "arrete-ici",
+            ArretFait::ArreteIciSansJeton => "arrete-ici-sans-jeton",
             ArretFait::NonEcrit => "non-ecrit",
         }
     }
@@ -631,12 +637,19 @@ mod tests {
     /// the ones informatech_arret.dart matches.
     #[test]
     fn informatech_p4_what_the_stop_window_says() {
-        assert_eq!(arret_fait(false, false), ArretFait::NonEcrit);
-        assert_eq!(arret_fait(false, true), ArretFait::NonEcrit, "a 204 without the disk is not « arrêté »");
-        assert_eq!(arret_fait(true, false), ArretFait::ArreteIci);
-        assert_eq!(arret_fait(true, true), ArretFait::Arrete);
-        let mots: Vec<_> = [ArretFait::Arrete, ArretFait::ArreteIci, ArretFait::NonEcrit].iter().map(|f| f.mot()).collect();
-        assert_eq!(mots, ["arrete", "arrete-ici", "non-ecrit"]);
+        for jeton in [true, false] {
+            assert_eq!(arret_fait(false, false, jeton), ArretFait::NonEcrit);
+            assert_eq!(arret_fait(false, true, jeton), ArretFait::NonEcrit, "a 204 without the disk is not « arrêté »");
+            assert_eq!(arret_fait(true, true, jeton), ArretFait::Arrete);
+        }
+        assert_eq!(arret_fait(true, false, true), ArretFait::ArreteIci);
+        // Styx 23/12: no token to send it with = never « dès que la connexion Internet revient ».
+        assert_eq!(arret_fait(true, false, false), ArretFait::ArreteIciSansJeton);
+        let mots: Vec<_> = [ArretFait::Arrete, ArretFait::ArreteIci, ArretFait::ArreteIciSansJeton, ArretFait::NonEcrit]
+            .iter()
+            .map(|f| f.mot())
+            .collect();
+        assert_eq!(mots, ["arrete", "arrete-ici", "arrete-ici-sans-jeton", "non-ecrit"]);
         let fenetre = include_str!("../flutter/lib/desktop/pages/informatech_arret.dart").replace("\r\n", "\n");
         for m in &mots {
             assert!(fenetre.contains(&format!("'{m}'")), "the window reads {m}");
@@ -1354,7 +1367,7 @@ pub(crate) mod service {
         if livre {
             effacer_arret(&a);
         }
-        super::arret_fait(ecrit, livre)
+        super::arret_fait(ecrit, livre, acces.is_some())
     }
 
     /// I3: the stop is removed from the file only if it is still this one, then « nothing waiting » is published.
