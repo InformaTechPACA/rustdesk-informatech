@@ -136,6 +136,29 @@ pub(crate) fn permanent_accorde(sans_clic: Option<&SansClic>, arret_local: bool,
     fin > maintenant_ms && fin - maintenant_ms <= SANS_CLIC_MAX_MS
 }
 
+/// I2: what one answer to /valide teaches about the agreement. None = nothing (no answer: the last one known stays,
+/// so the client can still stop it offline). 410, `fini` or `couper` = no agreement any more.
+pub(crate) fn accord_appris(r: &Reponse) -> Option<Option<SansClic>> {
+    match r {
+        Reponse::Retire => Some(None),
+        Reponse::Valide(v) if v.fini || v.couper => Some(None),
+        Reponse::Valide(v) => Some(v.sans_clic.clone()),
+        Reponse::Silence => None,
+    }
+}
+
+/// P4, tray (SPEC §3, Styx): the date in « Accès permanent jusqu'au {date} », only while R9 would let a login in
+/// without a click on the PC's clock and no local stop waits. The last full day: `endsAt` is midnight at the start
+/// of the day after (Styx, Franky: `endsAt` − 1 ms), dd/mm/yyyy on the PC's time zone.
+pub(crate) fn date_permanent(s: Option<&SansClic>, arret_local: bool, maintenant_ms: i64) -> Option<String> {
+    if !permanent_accorde(s, arret_local, maintenant_ms) {
+        return None;
+    }
+    let fin = instant_ms(s?.ends_at.as_deref()?)?;
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(fin - 1).single().map(|d| d.format("%d/%m/%Y").to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refus {
     Retire,
@@ -451,6 +474,36 @@ pub(crate) fn id_connu(octets: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P4, I2: what the tray learns from each answer, and the date it shows: the last full day, never with a stop
+    /// waiting, never past or over 366 days.
+    #[test]
+    fn informatech_p4_the_tray_date() {
+        let a = SansClic { id: "a1".into(), agreed_at: None, ends_at: Some("2027-03-10T23:00:00.000Z".into()) };
+        let v = |fini, couper, sans_clic| {
+            Reponse::Valide(Valide { fini, couper, technicien: None, sans_clic, a_renouveler: false })
+        };
+        assert_eq!(accord_appris(&v(false, false, Some(a.clone()))), Some(Some(a.clone())));
+        assert_eq!(accord_appris(&v(false, false, None)), Some(None));
+        assert_eq!(accord_appris(&v(true, false, Some(a.clone()))), Some(None), "fini");
+        assert_eq!(accord_appris(&v(false, true, Some(a.clone()))), Some(None), "couper");
+        assert_eq!(accord_appris(&Reponse::Retire), Some(None));
+        assert_eq!(accord_appris(&Reponse::Silence), None, "no answer keeps the last one");
+
+        let fin = instant_ms("2027-03-10T23:00:00.000Z").unwrap();
+        let jour = |ms: i64| {
+            use chrono::TimeZone;
+            chrono::Local.timestamp_millis_opt(ms).single().unwrap().format("%d/%m/%Y").to_string()
+        };
+        let avant = fin - 30 * JOUR_MS;
+        assert_eq!(date_permanent(Some(&a), false, avant), Some(jour(fin - 1)), "the last full day");
+        assert_eq!(date_permanent(Some(&a), true, avant), None, "a stop waits");
+        assert_eq!(date_permanent(Some(&a), false, fin), None, "over");
+        assert_eq!(date_permanent(Some(&a), false, fin - SANS_CLIC_MAX_MS - 1), None, "over 366 days away");
+        assert_eq!(date_permanent(None, false, avant), None);
+        let sans_fin = SansClic { ends_at: None, ..a.clone() };
+        assert_eq!(date_permanent(Some(&sans_fin), false, avant), None);
+    }
 
     /// P4: the disk decides first; only a stop on disk AND delivered reads « Accès permanent arrêté ». The words are
     /// the ones informatech_arret.dart matches.
@@ -900,6 +953,24 @@ pub(crate) mod service {
     /// I2a: the stop as the Hub reads it.
     const CLE_SANS_CLIC: &str = r"SOFTWARE\InformaTech\OPMD-sans-clic";
 
+    /// I2, P4: the last agreement the server gave this service (memory only for now; the file part of I2 needs one
+    /// lock with the stop's read-modify-write first). None = no answer since the start.
+    static ACCORD: std::sync::Mutex<Option<SansClic>> = std::sync::Mutex::new(None);
+
+    /// I2: after every answer to /valide (login, during a connection, idle, service start).
+    pub(crate) fn retenir_accord(r: &Reponse) {
+        if let Some(appris) = accord_appris(r) {
+            *ACCORD.lock().unwrap_or_else(|e| e.into_inner()) = appris;
+        }
+    }
+
+    /// P4: the tray's « Accès permanent jusqu'au {date} » and its « Arrêter l'accès permanent ». The stop file is read
+    /// each time (R9: anything unreadable = a stop waits = nothing to show).
+    pub(crate) fn date_permanent_ici() -> Option<String> {
+        let accord = ACCORD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        date_permanent(accord.as_ref(), arret_local_en_attente(), maintenant_ms())
+    }
+
     pub(crate) fn maintenant_s() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
     }
@@ -943,7 +1014,9 @@ pub(crate) mod service {
                 Err(_) => return Reponse::Silence,
             }
         }
-        lire_reponse(Some(statut), &lu)
+        let r = lire_reponse(Some(statut), &lu);
+        retenir_accord(&r);
+        r
     }
 
     /// I1 with the token on this PC: none, or not trusted = refused, no window.
@@ -1113,6 +1186,9 @@ pub(crate) mod service {
 
     /// I3: the stop is removed from the file only if it is still this one, then « nothing waiting » is published.
     pub(crate) fn effacer_arret(a: &ArretLocal) {
+        // Called only once the stop was delivered (204) or a new opening carried it: either way the agreement is
+        // over, so the tray stops showing it now, not at the next /valide.
+        *ACCORD.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let Some(lu) = lire_sans_clic() else {
             journal("the local stop could not be removed: file not trusted");
             return;

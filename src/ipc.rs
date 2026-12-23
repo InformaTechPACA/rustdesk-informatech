@@ -425,6 +425,10 @@ pub enum Data {
     /// session); the service answers what the window then says (on disk and delivered, on disk only, not on disk).
     #[cfg(windows)]
     InformatechArretPermanent(Option<crate::informatech_acces::ArretFait>),
+    /// InformaTech C1 (P4): the tray asks with None; the service answers Some(the last full day of the standing
+    /// agreement, dd/mm/yyyy) while one would let a login in without a click, Some(None) otherwise.
+    #[cfg(windows)]
+    InformatechPermanent(Option<Option<String>>),
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error
@@ -1131,6 +1135,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                 .await
                 .unwrap_or(crate::informatech_acces::ArretFait::NonEcrit);
             allow_err!(stream.send(&Data::InformatechArretPermanent(Some(fait))).await);
+        }
+        // C1 (P4): read-only, what the tray shows; the stop file is read, nothing is written.
+        #[cfg(windows)]
+        Data::InformatechPermanent(None) => {
+            let date = crate::informatech_acces::service::date_permanent_ici();
+            allow_err!(stream.send(&Data::InformatechPermanent(Some(date))).await);
         }
         #[cfg(windows)]
         Data::ControlledSessionCount(_) => {

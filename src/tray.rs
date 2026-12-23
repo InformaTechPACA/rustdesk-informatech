@@ -9,6 +9,34 @@ use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::time::Duration;
 
+/// InformaTech C1 (P4, c1-visible SPEC §3): the tray's « Arrêter l'accès permanent » opens this window in its own
+/// process (flutter/lib/desktop/pages/informatech_arret.dart, `kInformatechArgArret`), with one more argument while a
+/// connection is open (`kInformatechArgEnConnexion`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_ARG_ARRET: &str = "--informatech-arret";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_ARG_EN_CONNEXION: &str = "--informatech-en-connexion";
+/// Styx's words (Leia/revues/20261220-c1-textes-client.md §1), the typographic apostrophe of Gon's boards.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INFORMATECH_ARRETER: &str = "Arrêter l’accès permanent";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// P4, SPEC §3: the tooltip's second line for a permanent access at rest. While connected the upstream line stays
+/// until the rest of §3 (« InformaTech est connecté », « Quelqu'un est connecté ») lands with its verified state.
+pub(crate) fn informatech_ligne_permanent(date: &str) -> String {
+    format!("Accès permanent jusqu’au {date}")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// P4: the stop window's arguments.
+pub(crate) fn informatech_args_arret(sessions: usize) -> Vec<&'static str> {
+    let mut args = vec![INFORMATECH_ARG_ARRET];
+    if sessions > 0 {
+        args.push(INFORMATECH_ARG_EN_CONNEXION);
+    }
+    args
+}
+
 pub fn start_tray() {
     if crate::ui_interface::get_builtin_option(keys::OPTION_HIDE_TRAY) == "Y" {
         #[cfg(not(target_os = "macos"))]
@@ -80,21 +108,29 @@ fn make_tray() -> hbb_common::ResultType<()> {
     } else {
         tray_menu.append_items(&[&open_i]).ok();
     }
-    let tooltip = |count: usize| {
-        if count == 0 {
-            format!(
-                "{} {}",
-                crate::get_app_name(),
-                translate("Service is running".to_owned()),
-            )
-        } else {
-            format!(
-                "{} - {}\n{}",
-                crate::get_app_name(),
-                translate("Ready".to_owned()),
-                translate("{".to_string() + &format!("{count}") + "} sessions"),
-            )
-        }
+    // InformaTech C1 (P4): in the menu only while the service says a standing agreement would let a login in without
+    // a click (`Data::InformatechPermanent`).
+    #[cfg(windows)]
+    let arret_i = MenuItem::new(INFORMATECH_ARRETER, true, None);
+    #[cfg(windows)]
+    let mut informatech_permanent: Option<String> = None;
+    #[cfg(windows)]
+    let mut informatech_sessions: usize = 0;
+    #[cfg(windows)]
+    let mut fenetre_arret: Option<std::process::Child> = None;
+    let tooltip = |count: usize, permanent: Option<&str>| match (count, permanent) {
+        (0, Some(date)) => format!("{}\n{}", crate::get_app_name(), informatech_ligne_permanent(date)),
+        (0, None) => format!(
+            "{} {}",
+            crate::get_app_name(),
+            translate("Service is running".to_owned()),
+        ),
+        _ => format!(
+            "{} - {}\n{}",
+            crate::get_app_name(),
+            translate("Ready".to_owned()),
+            translate("{".to_string() + &format!("{count}") + "} sessions"),
+        ),
     };
     let mut _tray_icon: Arc<Mutex<Option<TrayIcon>>> = Default::default();
 
@@ -156,7 +192,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
             let mut builder = TrayIconBuilder::new()
                 .with_id(crate::get_app_name().to_lowercase())
                 .with_menu(Box::new(tray_menu.clone()))
-                .with_tooltip(tooltip(0))
+                .with_tooltip(tooltip(0, None))
                 .with_icon(icon.clone());
             #[cfg(target_os = "macos")]
             {
@@ -188,6 +224,15 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         if let Ok(event) = menu_channel.try_recv() {
+            // P4: one stop window at a time; a second click while it is open does nothing.
+            #[cfg(windows)]
+            if event.id == arret_i.id() {
+                let ouverte = fenetre_arret.as_mut().is_some_and(|f| matches!(f.try_wait(), Ok(None)));
+                if !ouverte {
+                    fenetre_arret = crate::run_me(informatech_args_arret(informatech_sessions)).ok();
+                }
+                return;
+            }
             if let Some(quit_i) = &quit_i {
                 if event.id == quit_i.id() {
                     /* failed in windows, seems no permission to check system process
@@ -250,11 +295,29 @@ fn make_tray() -> hbb_common::ResultType<()> {
         if let Ok(data) = ipc_receiver.try_recv() {
             match data {
                 Data::ControlledSessionCount(count) => {
+                    informatech_sessions = count;
                     _tray_icon
                         .lock()
                         .unwrap()
                         .as_mut()
-                        .map(|t| t.set_tooltip(Some(tooltip(count))));
+                        .map(|t| t.set_tooltip(Some(tooltip(count, informatech_permanent.as_deref()))));
+                }
+                Data::InformatechPermanent(Some(date)) => {
+                    match (informatech_permanent.is_some(), date.is_some()) {
+                        (false, true) => {
+                            tray_menu.append(&arret_i).ok();
+                        }
+                        (true, false) => {
+                            tray_menu.remove(&arret_i).ok();
+                        }
+                        _ => {}
+                    }
+                    informatech_permanent = date;
+                    _tray_icon
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|t| t.set_tooltip(Some(tooltip(informatech_sessions, informatech_permanent.as_deref()))));
                 }
                 _ => {}
             }
@@ -266,6 +329,9 @@ fn make_tray() -> hbb_common::ResultType<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
     let mut last_count = 0;
+    // InformaTech C1 (P4): asked every 5 s; only a change is passed on.
+    let mut dernier_permanent: Option<Option<String>> = None;
+    let mut tour: u32 = 0;
     loop {
         if let Ok(mut c) = crate::ipc::connect(1000, "").await {
             let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
@@ -284,12 +350,22 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
                                     sender.send(Data::ControlledSessionCount(count)).ok();
                                 }
                             }
+                            Ok(Some(Data::InformatechPermanent(Some(date)))) => {
+                                if dernier_permanent.as_ref() != Some(&date) {
+                                    dernier_permanent = Some(date.clone());
+                                    sender.send(Data::InformatechPermanent(Some(date))).ok();
+                                }
+                            }
                             _ => {}
                         }
                     }
 
                     _ = timer.tick() => {
                         c.send(&Data::ControlledSessionCount(0)).await.ok();
+                        if tour % 5 == 0 {
+                            c.send(&Data::InformatechPermanent(None)).await.ok();
+                        }
+                        tour = tour.wrapping_add(1);
                     }
                 }
             }
@@ -315,4 +391,22 @@ fn load_icon_from_asset() -> Option<image::DynamicImage> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P4: the tray and the window agree on their arguments; the stop window gets the « connection open » line only
+    /// while one is; Styx's words.
+    #[test]
+    fn informatech_p4_the_tray_opens_the_stop_window() {
+        assert_eq!(informatech_args_arret(0), vec![INFORMATECH_ARG_ARRET]);
+        assert_eq!(informatech_args_arret(2), vec![INFORMATECH_ARG_ARRET, INFORMATECH_ARG_EN_CONNEXION]);
+        let fenetre = include_str!("../flutter/lib/desktop/pages/informatech_arret.dart").replace("\r\n", "\n");
+        assert!(fenetre.contains(&format!("const String kInformatechArgArret = '{INFORMATECH_ARG_ARRET}';")));
+        assert!(fenetre.contains(&format!("const String kInformatechArgEnConnexion = '{INFORMATECH_ARG_EN_CONNEXION}';")));
+        assert_eq!(INFORMATECH_ARRETER, "Arrêter l’accès permanent");
+        assert_eq!(informatech_ligne_permanent("31/01/2027"), "Accès permanent jusqu’au 31/01/2027");
+    }
 }
