@@ -2366,11 +2366,9 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 // ===========================================================================
 // InformaTech — personnalisation du client (bloc UNIQUE à rejouer tel quel à
 // chaque nouvelle version de RustDesk ; tout tient ici, rien dans le
-// sous-module hbb_common). Objectif : sur le poste contrôlé, RustDesk
-// n'affiche ni icône de zone de notification, ni fenêtre de connexion. Le hub
-// InformaTech affiche à la place sa propre bannière « InformaTech est
-// connecté » avec un bouton Couper : le consentement reste visible, il est
-// seulement déplacé de l'UI native vers l'UI du hub.
+// sous-module hbb_common). C1 (R11, 23/12/2026): nothing is hidden any more. The tray icon and the connection
+// window (--cm) are always there; the lines below that once hid them are kept for the history of the block, and
+// say what each setting is now pinned to.
 //
 // On reproduit ici, en dur dans le binaire, ce qu'un « custom client »
 // officiel recevrait via un custom.txt signé (clé de signature de RustDesk
@@ -2383,13 +2381,15 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 //                        Windows le valide (validate_install_app_name) et
 //                        l'utilise pour le nom de service, le dossier
 //                        d'installation et le nom de l'exe (InformaTech.exe).
-//   - hide-tray = Y   -> masque l'icône de zone de notification.
-//                        Lu via get_builtin_option() => BUILTIN_SETTINGS.
-//   - allow-hide-cm = Y, approve-mode = password,
+//   - hide-tray = N   -> (R11) the tray icon is never hidden. Read through get_builtin_option() => BUILTIN_SETTINGS,
+//                        which only this code fills (no custom.txt).
+//   - allow-hide-cm = N, approve-mode = password,
 //     verification-method = use-permanent-password
-//                     -> les trois conditions de password_security::hide_cm(),
-//                        qui masque la fenêtre de gestion des connexions (--cm).
-//                        Lus via Config::get_option() => OVERWRITE_SETTINGS (verrouillés).
+//                     -> (R11) allow-hide-cm is the third condition of password_security::hide_cm(): N makes it
+//                        false whatever the other two say, so the --cm window is never hidden.
+//                        Read through Config::get_option() => OVERWRITE_SETTINGS (locked).
+//   - allow-logon-screen-password = N (BUILTIN), direct-server = N and enable-lan-discovery = N (OVERWRITE): (R11)
+//                        no way in from the logon screen, by direct IP or by LAN discovery.
 //
 // OPMD 0.1.0: our own ID/relay server (OPMD_SERVER, OPMD_SERVER_KEY below), locked too. No fallback to the
 // public RustDesk servers: if ours is unreachable, connections fail.
@@ -2910,11 +2910,21 @@ pub(crate) fn informatech_permissions_forcees() -> Vec<&'static str> {
 /// InformaTech (S-093, S-094, S-096; Scylla 23/11 from Chopper's B2 on 0.1.3): engine options an administrator could
 /// otherwise store and the engine would follow. No insecure TLS fallback on the engine's TLS paths, no API server of
 /// anyone's choosing (the product uses none: empty, as the default), no LAN discovery answers.
-pub(crate) const INFORMATECH_OPTIONS_VERROUILLEES: [(&str, &str); 3] = [
+/// C1 R11: no direct IP access either.
+pub(crate) const INFORMATECH_OPTIONS_VERROUILLEES: [(&str, &str); 4] = [
     (keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK, "N"),
     (keys::OPTION_API_SERVER, ""),
     (keys::OPTION_ENABLE_LAN_DISCOVERY, "N"),
+    (keys::OPTION_DIRECT_SERVER, "N"),
 ];
+/// C1 R11: the built-in settings this code pins off. BUILTIN_SETTINGS is filled only here (no custom.txt), so these
+/// are their only values. The release workflow fails if either is turned back on.
+pub(crate) const INFORMATECH_INTEGRES_VERROUILLES: [(&str, &str); 2] = [
+    (keys::OPTION_HIDE_TRAY, "N"),
+    (keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD, "N"),
+];
+/// C1 R11: the connection window (`--cm`) is never hidden. `password_security::hide_cm()` reads this literal.
+pub(crate) const INFORMATECH_CM_MASQUABLE: &str = "N";
 /// S-094: WebRTC is compiled in upstream. Locked off on the viewer (`enable-webrtc`, a local option) and refused by the
 /// PC engine whatever an offer says (`rendezvous_mediator.rs`, the answer to a punch-hole offer).
 pub(crate) const INFORMATECH_REFUSE_WEBRTC: bool = true;
@@ -2933,14 +2943,17 @@ pub(crate) fn apply_informatech_defaults() {
     // ce qui évite de modifier (et donc de forker) le sous-module hbb_common.
     *config::APP_NAME.write().unwrap() = "InformaTech".to_owned();
 
-    config::BUILTIN_SETTINGS
-        .write()
-        .unwrap()
-        .insert(keys::OPTION_HIDE_TRAY.to_owned(), "Y".to_owned());
+    {
+        let mut integres = config::BUILTIN_SETTINGS.write().unwrap();
+        for (option, valeur) in INFORMATECH_INTEGRES_VERROUILLES {
+            integres.insert(option.to_owned(), valeur.to_owned());
+        }
+    }
     // InformaTech: OVERWRITE, not DEFAULT. A default loses to any value stored in the service's config file, and
-    // the OPMD trial of 16/10 showed the --cm window on the client. Overwritten options always win in every
-    // process and cannot be changed by --option or the settings UI, so hide_cm() is always true. Our product
-    // only uses the permanent password set by the hub, so locking these three is the intended behaviour.
+    // nothing stored can change them. Overwritten options always win in every process and cannot be changed by
+    // --option or the settings UI. C1 R11: allow-hide-cm is locked to N, so hide_cm() is always false. Our product
+    // only uses the permanent password set by the hub, then the engine's own window (C1), so approve-mode and
+    // verification-method stay locked as they are.
     let mut forces = config::OVERWRITE_SETTINGS.write().unwrap();
     forces.insert(keys::OPTION_APPROVE_MODE.to_owned(), "password".to_owned());
     forces.insert(
@@ -2949,7 +2962,7 @@ pub(crate) fn apply_informatech_defaults() {
     );
     // "allow-hide-cm" n'a pas de constante dédiée dans base::config::keys ;
     // password_security::hide_cm() le lit par ce littéral.
-    forces.insert("allow-hide-cm".to_owned(), "Y".to_owned());
+    forces.insert("allow-hide-cm".to_owned(), INFORMATECH_CM_MASQUABLE.to_owned());
     // OPMD's own server, locked: no stored config or option can point the engine elsewhere.
     forces.insert("custom-rendezvous-server".to_owned(), OPMD_SERVER.to_owned());
     forces.insert(keys::OPTION_RELAY_SERVER.to_owned(), OPMD_SERVER.to_owned());
@@ -3631,6 +3644,32 @@ mod tests {
         }
         assert!(!informatech_option_verrouillee("audio-input"));
         assert!(INFORMATECH_REFUSE_WEBRTC && INFORMATECH_SANS_DECOUVERTE_LAN);
+    }
+
+    /// C1 R11 (test 31): no hidden setting. The tray and the `--cm` window are never hidden, and there is no way in from
+    /// the logon screen, by direct IP or by LAN discovery; the overwritten ones refuse `--option`. The source never
+    /// turns either hiding setting back on (the release workflow checks the same lines).
+    #[test]
+    fn informatech_c1_r11_nothing_hidden() {
+        let _verrou = OVERWRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let _remise = RemiseDefauts::prendre();
+        apply_informatech_defaults();
+        assert_eq!(get_builtin_option(keys::OPTION_HIDE_TRAY), "N");
+        assert_eq!(get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD), "N");
+        assert_eq!(Config::get_option("allow-hide-cm"), "N");
+        assert!(!hbb_common::password_security::hide_cm(), "the --cm window is never hidden");
+        assert_eq!(Config::get_option(keys::OPTION_DIRECT_SERVER), "N");
+        assert_eq!(Config::get_option(keys::OPTION_ENABLE_LAN_DISCOVERY), "N");
+        for option in ["allow-hide-cm", keys::OPTION_DIRECT_SERVER, keys::OPTION_ENABLE_LAN_DISCOVERY] {
+            assert!(informatech_option_verrouillee(option), "{option}");
+        }
+        let src = include_str!("common.rs").replace("\r\n", "\n");
+        let code = &src[..src.find("#[cfg(test)]").expect("test module")];
+        assert!(code.contains("pub(crate) const INFORMATECH_CM_MASQUABLE: &str = \"N\";"));
+        assert!(code.contains("(keys::OPTION_HIDE_TRAY, \"N\"),"));
+        assert!(code.contains("(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD, \"N\"),"));
+        assert!(!code.contains("OPTION_HIDE_TRAY.to_owned(), \"Y\""));
+        assert!(!code.contains("\"allow-hide-cm\".to_owned(), \"Y\""));
     }
 
     /// Argos P4/P5 (23/11): serialises the tests that change process-wide config (`apply_informatech_defaults`).

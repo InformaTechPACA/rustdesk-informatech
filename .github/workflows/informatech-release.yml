@@ -116,6 +116,22 @@ jobs:
             exit 1
           fi
 
+      # C1 R11: no hidden setting. The tray icon and the connection window are never hidden, and there is no way in
+      # from the logon screen. Also covered by the engine's test informatech_c1_r11_nothing_hidden.
+      - name: OPMD hides nothing (C1 R11)
+        shell: bash
+        run: |
+          for pin in 'pub(crate) const INFORMATECH_CM_MASQUABLE: &str = "N";' '(keys::OPTION_HIDE_TRAY, "N"),' '(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD, "N"),' '(keys::OPTION_DIRECT_SERVER, "N"),' '(keys::OPTION_ENABLE_LAN_DISCOVERY, "N"),'; do
+            if ! grep -qF "$pin" src/common.rs; then
+              echo "::error::src/common.rs no longer pins: $pin"
+              exit 1
+            fi
+          done
+          if grep -Eq 'OPTION_HIDE_TRAY\.to_owned\(\), "Y"|"allow-hide-cm"\.to_owned\(\), "Y"' src/common.rs; then
+            echo "::error::src/common.rs hides the tray or the connection window again."
+            exit 1
+          fi
+
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
