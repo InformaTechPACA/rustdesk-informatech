@@ -9,7 +9,8 @@
 // « Couper l'accès » when the stop could not be written (Scylla notes/20261223-c1-p4-couper-acces-decision.md, option
 // A): the engine's cut (`informatech-couper-acces`, Zoro's Rust). Words: Styx 23/12; look: Gon 23/12 (board 5 reused,
 // no new board); Yoda's ruling 23/12: « Fermer » stays usable while the cut runs (closing does not cancel it), both
-// buttons again after a failure, no answer in 15 s is its own case.
+// buttons again after a failure, no answer once the request left (15 s, or the pipe broke after the send) is its own
+// case.
 
 import 'dart:async';
 import 'dart:io';
@@ -79,7 +80,8 @@ class _Textes {
   static const coupeCorps = 'Personne ne peut plus s’y connecter, même après un redémarrage. InformaTech en sera prévenu.';
   static const nonCoupe = 'L’accès n’a pas pu être coupé';
   static const nonCoupeCorps = 'Appelez InformaTech au $kInformatechTel.';
-  // No answer in 15 s: the cut may have happened (Styx, Yoda 23/12).
+  // No answer once the request left (15 s, or the pipe broke after the send): the cut may have happened (Styx, Yoda
+  // 23/12).
   static const sansReponse = 'Coupure non confirmée';
   static const sansReponseCorps =
       'Appelez InformaTech au $kInformatechTel$_nbsp: il vérifiera si l’accès est bien coupé.';
@@ -203,8 +205,9 @@ _Etape _lire(String mot) {
 }
 
 /// The cut's word (Zoro's Rust, `CoupeFaite`): `coupe` only when the PC step is done and holds across a reboot (Scylla
-/// condition 3); `sans-reponse` when the service took the request and did not answer within 15 s (the Rust side holds
-/// the 15 s). Anything else, an empty or error answer included, is « not cut ».
+/// condition 3); `sans-reponse` when the request left but no answer came back: none within 15 s, or the pipe broke
+/// after the send (the Rust side decides both, cfe7c454). Anything else, an empty or error answer included, is « not
+/// cut ».
 _Etape _lireCoupure(String mot) {
   switch (mot) {
     case 'coupe':
