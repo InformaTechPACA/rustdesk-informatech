@@ -1611,7 +1611,8 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     if get_windows_installer_state(&installed_subkey)? == Some(true) {
         bail!("Cannot install the EXE package over an existing MSI installation");
     }
-    let uninstall_str = get_uninstall(false, false)?;
+    // S-163: a reinstall is not a removal: the connection log keeps its addresses.
+    let uninstall_str = get_uninstall(false, false, false)?;
     let mut path = path.trim_end_matches('\\').to_owned();
     let (subkey, _path, start_menu, exe) = get_default_install_info();
     let mut exe = exe;
@@ -1849,7 +1850,10 @@ fn get_before_uninstall(kill_self: bool) -> String {
 /// The `uninstall_printer` parameter determines whether the command to uninstall the remote printer
 /// is included in the generated uninstall script. If `uninstall_printer` is `false`, the printer
 /// related command is omitted from the script.
-fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String> {
+/// InformaTech S-163: `vider_journal` adds the step that empties the remote side's addresses in the connection log
+/// (`--informatech-fin-journal`), after the service is stopped and deleted and every engine process killed, before
+/// the program folder goes. Only `uninstall_me` asks it, and only for a real removal.
+fn get_uninstall(kill_self: bool, uninstall_printer: bool, vider_journal: bool) -> ResultType<String> {
     let (subkey, path, start_menu, _) = get_install_info();
     let installer_state = get_windows_installer_state(&subkey)?;
     if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
@@ -1861,9 +1865,13 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
 
     let mut uninstall_cert_cmd = "".to_string();
     let mut uninstall_printer_cmd = "".to_string();
+    let mut informatech_journal_cmd = "".to_string();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_path) = exe.to_str() {
             uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
+            if vider_journal {
+                informatech_journal_cmd = format!("\"{}\" {}", exe_path, INFORMATECH_FIN_JOURNAL);
+            }
             if uninstall_printer {
                 uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
             }
@@ -1874,6 +1882,7 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     {before_uninstall}
     {uninstall_printer_cmd}
     {uninstall_cert_cmd}
+    {informatech_journal_cmd}
     reg delete {subkey} /f
     {uninstall_amyuni_idd}
     if exist \"{path}\" rd /s /q \"{path}\"
@@ -1887,8 +1896,15 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     ))
 }
 
-pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
-    run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+/// InformaTech S-163: the argument after `--uninstall` that keeps the connection log's addresses. Passed by the kit
+/// only where it REPLACES an engine (Styx Leia 57a38d2, Scylla 156fcdc); no argument = a real removal = emptied.
+/// An engine before 0.1.7 ignores it and still uninstalls.
+pub const INFORMATECH_GARDER_ADRESSES: &str = "--informatech-garder-adresses";
+/// InformaTech S-163: the step the uninstall script runs (see `get_uninstall`).
+pub const INFORMATECH_FIN_JOURNAL: &str = "--informatech-fin-journal";
+
+pub fn uninstall_me(kill_self: bool, garder_adresses: bool) -> ResultType<()> {
+    run_cmds(get_uninstall(kill_self, true, !garder_adresses)?, true, "uninstall")
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {

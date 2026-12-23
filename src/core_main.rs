@@ -233,7 +233,9 @@ pub fn core_main() -> Option<Vec<String>> {
         {
             use crate::platform;
             if args[0] == "--uninstall" {
-                if let Err(err) = platform::uninstall_me(true) {
+                // S-163: only the kit's replacement keeps the addresses; anything else after it is ignored, as before.
+                let garder = args.get(1).map(|a| a.as_str()) == Some(platform::INFORMATECH_GARDER_ADRESSES);
+                if let Err(err) = platform::uninstall_me(true, garder) {
                     log::error!("Failed to uninstall: {}", err);
                 }
                 return None;
@@ -295,6 +297,9 @@ pub fn core_main() -> Option<Vec<String>> {
                     .duration(Duration::Short)
                     .show()
                     .ok();
+                return None;
+            } else if args[0] == platform::INFORMATECH_FIN_JOURNAL {
+                crate::informatech_journal::fin_a_la_desinstallation();
                 return None;
             } else if args[0] == "--uninstall-cert" {
                 #[cfg(windows)]

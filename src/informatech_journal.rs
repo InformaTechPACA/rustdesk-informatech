@@ -339,6 +339,33 @@ pub(crate) fn garder(contenu: &[u8], maintenant: u64) -> Vec<u8> {
     sortie
 }
 
+/// S-163 (Styx Leia 59e4b15, Scylla 4bd1426 then 156fcdc): what stays of the log once the engine is REALLY removed. The
+/// lines `garder` keeps (one year at most, our own lines only, the cap), with what the remote side declared or showed
+/// emptied in every `debut`: `pair` and `nom` become "", `ip` becomes null (the agreed shape: a string or null, and null
+/// is what the engine writes when it has none). `id`, dates, kind and the
+/// other kinds of lines stay as they were, byte for byte. Running it again changes nothing.
+pub(crate) fn sans_adresses(contenu: &[u8], maintenant: u64) -> Vec<u8> {
+    let mut sortie = Vec::new();
+    for l in garder(contenu, maintenant).split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        match serde_json::from_slice::<serde_json::Value>(l) {
+            Ok(serde_json::Value::Object(mut o)) if o.get("evt").and_then(|v| v.as_str()) == Some("debut") => {
+                for champ in ["pair", "nom"] {
+                    if o.contains_key(champ) {
+                        o.insert(champ.to_owned(), serde_json::Value::from(""));
+                    }
+                }
+                if o.contains_key("ip") {
+                    o.insert("ip".to_owned(), serde_json::Value::Null);
+                }
+                sortie.extend_from_slice(serde_json::to_string(&o).unwrap_or_default().as_bytes());
+            }
+            _ => sortie.extend_from_slice(l),
+        }
+        sortie.push(b'\n');
+    }
+    sortie
+}
+
 /// What an existing log holds; empty when there is no log yet. Scylla 17/11: a log that cannot be read (locked,
 /// an I/O error) or that is far too big to be ours is an ERROR, never an empty content: the caller then does not
 /// re-create the file (that would empty the client's record) and logs nothing until the next try.
@@ -414,6 +441,11 @@ pub(crate) fn plan(parent: Niveau, dossier: Niveau, fichier: Niveau) -> Plan {
 /// is touched. The only thing deleted is this module's own temporary file, one file, never a folder and never
 /// recursively: if that name is anything else (a folder, a link), this fails and nothing is logged.
 pub(crate) fn recreer(d: &Path, ancien: &[u8], maintenant: u64) -> std::io::Result<()> {
+    remplacer(d, &garder(ancien, maintenant))
+}
+
+/// The log of folder `d` becomes `contenu`, the way `recreer` says (temporary file, flushed, renamed over the log).
+pub(crate) fn remplacer(d: &Path, contenu: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = d.join(TEMPORAIRE);
     match std::fs::symlink_metadata(&tmp) {
@@ -423,7 +455,7 @@ pub(crate) fn recreer(d: &Path, ancien: &[u8], maintenant: u64) -> std::io::Resu
         Err(e) => return Err(e),
     }
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    f.write_all(&garder(ancien, maintenant))?;
+    f.write_all(contenu)?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, d.join(FICHIER))
@@ -537,6 +569,51 @@ mod service {
             return false;
         };
         recreer(d, &ancien, maintenant()).is_ok() && fiable(&p)
+    }
+
+    /// S-163: `--informatech-fin-journal`, started by the uninstall script of `--uninstall` only (never by `install_me`,
+    /// `--update` nor the kit's replacement, which asks to keep the addresses), after the service was stopped and
+    /// deleted and every engine process killed, before the program folder goes. The log of a removed engine keeps its
+    /// history without the remote side's addresses (`sans_adresses`). Order (Scylla 156fcdc): the service must not run
+    /// (one writer); the trust check of the three levels first, and one that is not trusted touches nothing; then the
+    /// file is rewritten (temporary file, sync, rename) and given back to SYSTEM, the folder's rights inherited as
+    /// before. Never PowerShell, never a recursive delete. A failure is said in this process's log and never stops
+    /// the uninstall (the script goes on whatever this returns). Then the state key reads « hors-service », never
+    /// « actif », and the local stop's key (I2a) goes.
+    pub fn fin_a_la_desinstallation() {
+        use std::ffi::OsStr;
+        if crate::platform::is_self_service_running() {
+            journal("S-163: the service still runs: the log is left whole");
+            return;
+        }
+        let fait = (|| -> Result<(), &'static str> {
+            let d = dossier().ok_or("no system directory")?;
+            let parent = d.parent().ok_or("no parent folder")?;
+            let p = d.join(FICHIER);
+            match (niveau(parent), niveau(&d), niveau(&p)) {
+                (Niveau::Fiable, Niveau::Fiable, Niveau::Fiable) => {}
+                (_, _, Niveau::Absent) => return Ok(()),
+                _ => return Err("a level is not trusted: nothing touched"),
+            }
+            let ancien = lire(&p).map_err(|_| "the log cannot be read: nothing touched")?;
+            remplacer(&d, &sans_adresses(&ancien, maintenant())).map_err(|_| "the log could not be rewritten")?;
+            if !commande_ok("icacls.exe", &[p.as_os_str(), OsStr::new("/setowner"), OsStr::new("*S-1-5-18"), OsStr::new("/L")])
+                || !fiable(&p)
+            {
+                return Err("the rewritten log could not be given back to SYSTEM");
+            }
+            Ok(())
+        })();
+        match fait {
+            Ok(()) => journal("S-163: addresses removed from the log of the removed engine"),
+            Err(e) => hbb_common::log::error!("informatech journal: S-163: {e}"),
+        }
+        publier(false);
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        match RegKey::predef(HKEY_LOCAL_MACHINE).delete_subkey(r"SOFTWARE\InformaTech\OPMD-sans-clic") {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => journal("the local stop's key could not be removed"),
+            _ => {}
+        }
     }
 
     fn boucle(rx: Receiver<Message>) {
@@ -671,7 +748,7 @@ mod service {
 }
 
 #[cfg(windows)]
-pub use service::{debut, demande, demarrer, essai, fin, maintenant_s};
+pub use service::{debut, demande, demarrer, essai, fin, fin_a_la_desinstallation, maintenant_s};
 
 #[cfg(test)]
 mod tests {
@@ -789,6 +866,65 @@ mod tests {
         let (a, b) = (nouvel_id(), nouvel_id());
         assert!(id_valide(&a) && id_valide(&b) && a != b);
         assert!(!id_valide("0123") && !id_valide("0123456789abcdeg"));
+    }
+
+    /// S-163: a removed engine leaves its history without the remote side's addresses. Lines over one year go; in each
+    /// `debut`, `pair` and `nom` become "" and `ip` null; `id`, dates, kind, mode and every other line stay byte for
+    /// byte; the reader still takes the emptied lines; running it again changes nothing.
+    #[test]
+    fn s163_a_removed_engine_keeps_its_history_without_addresses() {
+        const AN: u64 = 365 * 24 * 3600;
+        let maintenant = 1_766_400_000u64;
+        let vieille = ligne_debut("fedcba9876543210", maintenant - AN - 1, "controle", "p", "n", "203.0.113.7", true, Mode::Clic);
+        let debut = ligne_debut(ID, maintenant - 60, "controle", "123 456 789", "PC de Bob", "203.0.113.7", true, Mode::Permanent);
+        let sans_ip = ligne_debut("00000000000000aa", maintenant - 50, "fichiers", "1", "x", "", false, Mode::Clic);
+        let demande = ligne_demande(ID, maintenant - 70, Reponse::Acceptee, true);
+        let essais = ligne_essais(maintenant - 40, 3);
+        let fin = ligne_fin(ID, maintenant - 30);
+        let contenu = format!("{vieille}\n{demande}\n{debut}\n{sans_ip}\n{essais}\n{fin}\nnot ours\n");
+        let vide = String::from_utf8(sans_adresses(contenu.as_bytes(), maintenant)).unwrap();
+        let lignes: Vec<&str> = vide.lines().collect();
+        assert_eq!(lignes.len(), 5, "{vide}");
+        assert_eq!((lignes[0], lignes[3], lignes[4]), (demande.as_str(), essais.as_str(), fin.as_str()), "other lines untouched");
+        let lu = |l: &str| serde_json::from_str::<serde_json::Value>(l).unwrap();
+        let mut attendu = lu(&debut);
+        attendu["pair"] = "".into();
+        attendu["nom"] = "".into();
+        attendu["ip"] = serde_json::Value::Null;
+        assert_eq!(lu(lignes[1]), attendu);
+        assert_eq!((attendu["id"].as_str(), attendu["t"].as_u64(), attendu["mode"].as_str()), (Some(ID), Some(maintenant - 60), Some("permanent")));
+        let mut attendu = lu(&sans_ip);
+        attendu["pair"] = "".into();
+        attendu["nom"] = "".into();
+        assert_eq!(lu(lignes[2]), attendu);
+        for l in &lignes {
+            assert!(ligne_valide(l.as_bytes()), "{l}");
+            assert!(!l.contains("203.0.113.7") && !l.contains("Bob") && !l.contains("123 456"), "{l}");
+        }
+        assert_eq!(sans_adresses(vide.as_bytes(), maintenant), vide.as_bytes(), "a second run changes nothing");
+        assert!(sans_adresses(b"", maintenant).is_empty());
+    }
+
+    /// S-163 (Scylla 4bd1426, 156fcdc): only a real removal empties the log. `install_me` (a reinstall or an update) and
+    /// the kit's replacement (`--uninstall --informatech-garder-adresses`) never do; the step runs after the service is
+    /// stopped and deleted and the engine processes killed, before the program folder goes; no .msi is built.
+    #[test]
+    fn s163_only_a_real_removal_empties_the_log() {
+        let w = include_str!("platform/windows.rs").replace("\r\n", "\n");
+        assert!(w.contains("    let uninstall_str = get_uninstall(false, false, false)?;"));
+        assert!(w.contains("    run_cmds(get_uninstall(kill_self, true, !garder_adresses)?, true, \"uninstall\")"));
+        assert_eq!(w.matches("get_uninstall(").count(), 3, "the definition and its two callers");
+        let debut = w.find("fn get_uninstall(kill_self: bool, uninstall_printer: bool, vider_journal: bool)").expect("get_uninstall");
+        let corps = &w[debut..debut + w[debut..].find("\n}\n").expect("end")];
+        let etape = corps.find("    {informatech_journal_cmd}\n").expect("step");
+        assert!(corps.find("    {before_uninstall}\n").unwrap() < etape);
+        assert!(etape < corps.find("rd /s /q \\\"{path}\\\"").expect("program folder"));
+        assert!(corps.contains("if vider_journal {"));
+        let main = include_str!("core_main.rs").replace("\r\n", "\n");
+        assert!(main.contains("let garder = args.get(1).map(|a| a.as_str()) == Some(platform::INFORMATECH_GARDER_ADRESSES);"));
+        assert!(main.contains("platform::uninstall_me(true, garder)"));
+        let flux = include_str!("../.github/workflows/informatech-release.yml");
+        assert!(!flux.contains("msbuild") && !flux.contains("OPMD-*.msi"));
     }
 
     /// C1 (I4): a flood of requests never pushes a connection out of the log.

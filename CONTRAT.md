@@ -25,7 +25,6 @@ télécharger, l'installer en silencieux, le détecter et le piloter.
 | Fichier | Rôle |
 |---|---|
 | `OPMD-0.1.1-x86_64.exe` | **Exe à déployer** : installeur portable auto-extractible (« portable packer » amont). C'est ce fichier que le hub télécharge et lance avec `--silent-install`. |
-| `OPMD-0.1.1-x86_64.msi` | Variante MSI (même contenu), fournie si besoin d'un déploiement MSI. |
 
 **URL de téléchargement directe de l'exe** :
 ```
@@ -194,8 +193,8 @@ OPMD-0.1.0-x86_64.exe --silent-install
   `flutter/windows/runner/resources/app_icon.ico` (.ico 7 tailles), `res/icon.png`
   (1024 px) et `flutter/assets/icon.svg`. **Effective à partir d'OPMD
   0.1.0** ; la pré-release `v1.5.0-informatech.0` porte encore le monogramme.
-- **MSI conservé** (produit facilement par les étapes amont). Si inutile, il
-  peut être retiré du workflow.
+- **MSI retiré** (S-163, 23/12/2026) : plus construit à partir d'OPMD 0.1.7. Aucun fichier du hub ni du kit ne le
+  nommait, et son désinstalleur ne passerait pas par l'étape qui vide les adresses du journal.
 
 ---
 

@@ -7,7 +7,7 @@
 # (donc faciles à conserver d'une version de RustDesk à l'autre), puis copie les
 # étapes Windows x64 (flutter) de flutter-build.yml, SANS arm64 ni signature de
 # code. Produit une pré-release sur ce dépôt avec l'exe portable auto-extractible
-# et le .msi.
+# (S-163 : plus de .msi, son désinstalleur ne passerait pas par l'étape du journal).
 #
 # To publish again: create a new tag opmd-v0.1.N (N incremented).
 # ============================================================================
@@ -268,21 +268,6 @@ jobs:
           mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/OPMD-${{ env.OPMD_VERSION }}-x86_64.exe
 
-      - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
-        with:
-          msbuild-architecture: x86
-
-      - name: Build msi
-        run: |
-          pushd ./res/msi
-          python preprocess.py --arp -d ../../rustdesk
-          nuget restore msi.sln
-          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
-          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
-          mv $msi.FullName ../../SignOutput/OPMD-${{ env.OPMD_VERSION }}-x86_64.msi
-          sha256sum ../../SignOutput/OPMD-*.msi
-
       - name: SHA-256
         shell: bash
         run: |
@@ -320,4 +305,3 @@ jobs:
             SHA-256 checksums are in the build job summary.
           files: |
             ./SignOutput/OPMD-*.exe
-            ./SignOutput/OPMD-*.msi
