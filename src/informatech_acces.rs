@@ -671,6 +671,19 @@ mod tests {
         assert!(Place::prendre(1003).is_some());
     }
 
+    /// Scylla's HIGH review 1: the same connection asking again gets no second guard, so nothing can free the place
+    /// under the first one.
+    #[test]
+    fn r4_never_two_guards_for_one_place() {
+        let _seul = SEUL.lock().unwrap_or_else(|e| e.into_inner());
+        let a = Place::prendre(3001).expect("free");
+        assert!(Place::prendre(3001).is_none(), "the same id again");
+        assert!(Place::prendre(3002).is_none(), "another connection: « déjà connecté »");
+        assert!(!Place::libre());
+        drop(a);
+        assert!(Place::libre());
+    }
+
     #[test]
     fn r4_test29_a_silent_connection_gives_its_place() {
         // One test owns the static place at a time: ids apart from the test above, and taken back at the end.
@@ -758,12 +771,12 @@ impl Place {
         PLACE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// None when another connection or request holds it.
+    /// None whenever it is held, by this same connection too (Scylla's HIGH review 1): never two guards for one
+    /// place, since dropping either frees it.
     pub(crate) fn prendre(conn_id: i32) -> Option<Place> {
         let mut p = Self::verrou();
         match p.as_ref() {
-            Some((autre, _)) if *autre != conn_id => None,
-            Some((_, vie)) => Some(Place(conn_id, vie.clone())),
+            Some(_) => None,
             None => {
                 let vie = std::sync::Arc::new(Vie::default());
                 *p = Some((conn_id, vie.clone()));

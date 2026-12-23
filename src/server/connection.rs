@@ -2836,6 +2836,8 @@ impl Connection {
         match entree(&reponse, service::arret_local_en_attente(), service::maintenant_ms()) {
             Entree::Refus(r) => {
                 log::info!("informatech: login refused by the server's answer: {}", r.mot());
+                // R15 (Scylla's HIGH review 2): a right password that ends here renews the password like any other.
+                crate::informatech_acces::demande_sans_suite(service::maintenant_s());
                 // I1 b, c: a 410 may be the seconds of a new opening; « withdrawn » is never the reason given.
                 let texte = if r == Refus::Retire { INFORMATECH_PREPARATION } else { INFORMATECH_TERMINE };
                 self.send_login_error(texte).await;
@@ -2860,17 +2862,20 @@ impl Connection {
                 // R8: no Windows session, click mode: refused, no window, counted in `essais`.
                 if crate::platform::is_prelogin() {
                     essai();
+                    crate::informatech_acces::demande_sans_suite(service::maintenant_s());
                     self.send_login_error(INFORMATECH_PERSONNE).await;
                     return false;
                 }
                 // R19: a window would sit under the lock screen. No pause.
                 if crate::platform::is_locked() {
+                    crate::informatech_acces::demande_sans_suite(service::maintenant_s());
                     self.send_login_error(INFORMATECH_VERROUILLE).await;
                     return false;
                 }
                 // R20: the window opens in the ACTIVE Windows session only. No pause.
                 if crate::informatech_cm::service::session_active().is_none() {
                     service::journal("login refused: this service is not in the active Windows session");
+                    crate::informatech_acces::demande_sans_suite(service::maintenant_s());
                     self.send_login_error(INFORMATECH_NON_MONTREE).await;
                     return false;
                 }
@@ -3408,6 +3413,15 @@ impl Connection {
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
+            // InformaTech C1 (R4, R5, R7, I4; Scylla's HIGH review 1): this connection already got past the password
+            // (it holds the place, a window may be open). Another LoginRequest would run the login again: closed
+            // here, the open window written and counted by on_close, the place given back by it alone.
+            #[cfg(windows)]
+            if self.informatech_place.is_some() {
+                crate::informatech_acces::service::journal("a second login request after the right password: closed");
+                self.on_close("informatech: second login request", false).await;
+                return false;
+            }
             if !self.check_login_scope(&lr).await {
                 return false;
             }
@@ -8802,5 +8816,50 @@ mod test {
         let rotation = include_str!("../informatech_rotation.rs").replace("\r\n", "\n");
         assert!(rotation.contains("if let Some(t0) = crate::informatech_acces::prendre_demande_sans_suite() {"));
         assert!(rotation.contains("if action == Action::Tourner && !crate::informatech_acces::Place::libre() {"));
+    }
+
+    /// Scylla's HIGH review 1 (R4, R5, R7, I4): a connection past the password that sends another LoginRequest is
+    /// closed before anything of the login runs again; on_close then writes and counts its open window and gives the
+    /// place back (the guard is never taken twice: r4_never_two_guards_for_one_place).
+    #[test]
+    fn informatech_c1_a_second_login_request_closes_the_connection() {
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
+        let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
+        let place = |quoi: &str| src.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
+        let login = place("        if let Some(message::Union::LoginRequest(lr)) = msg.union {\n");
+        let garde = login + src[login..].find("if self.informatech_place.is_some() {").expect("guard");
+        assert!(garde < login + src[login..].find("self.check_login_scope(&lr)").expect("scope"), "first thing");
+        let corps = &src[garde..garde + 400];
+        assert!(corps.find("self.on_close(\"informatech: second login request\", false).await;").unwrap() < corps.find("return false;").unwrap());
+        let fermeture = place("async fn on_close(&mut self, reason: &str, lock: bool) {");
+        let fenetre = &src[fermeture..fermeture + 2000];
+        assert!(fenetre.contains("self.informatech_fermer_fenetre(crate::informatech_journal::Reponse::SansReponse, true).await;"));
+    }
+
+    /// Scylla's HIGH review 2 (R15): the four refusals that come after the right password but before a window (the
+    /// server's refusal, R8, R19, R20) renew the password; a pause or « déjà connecté » never does.
+    #[test]
+    fn informatech_c1_r15_after_the_password_and_before_a_window() {
+        let tout = include_str!("connection.rs").replace("\r\n", "\n");
+        let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
+        let debut = src.find("async fn informatech_apres_mot_de_passe(&mut self) -> bool {").expect("login");
+        let corps = &src[debut..debut + src[debut..].find("\n    }\n").expect("end")];
+        const MARQUE: &str = "crate::informatech_acces::demande_sans_suite(service::maintenant_s());";
+        assert_eq!(corps.matches(MARQUE).count(), 4);
+        // Each mark sits in its branch, before that branch's error (or, for the server's refusal, its text).
+        for (branche, texte) in [
+            ("Entree::Refus(r) => {", "let texte = if r == Refus::Retire"),
+            ("if crate::platform::is_prelogin() {", "INFORMATECH_PERSONNE"),
+            ("if crate::platform::is_locked() {", "INFORMATECH_VERROUILLE"),
+            ("session_active().is_none() {", "INFORMATECH_NON_MONTREE"),
+        ] {
+            let b = corps.find(branche).unwrap_or_else(|| panic!("{branche}"));
+            let m = b + corps[b..].find(MARQUE).expect(branche);
+            assert!(m < b + corps[b..].find(texte).expect(texte), "{branche}");
+        }
+        // Pause and busy come before the place and never mark.
+        let place = corps.find("Place::prendre(").expect("place");
+        assert!(corps.find(MARQUE).unwrap() > place);
+        assert!(corps.find("INFORMATECH_DEJA_CONNECTE").unwrap() < corps.find(MARQUE).unwrap());
     }
 }

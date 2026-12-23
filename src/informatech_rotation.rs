@@ -675,6 +675,11 @@ fn retirer_au_repos(jeton: &str, nb_connexions: fn() -> usize) {
     } else {
         journal("access withdrawn (410 while idle): the local password could not be changed");
     }
+    // Scylla's HIGH review 3: checked again right at the erase, so a token a Hub wrote meanwhile is kept.
+    if regarder().1.map(|e| e.jeton) != Some(jeton.to_owned()) {
+        journal("410 to an idle call, but a new token arrived before the erase: kept");
+        return;
+    }
     if effacer_fichier().is_err() {
         journal("cannot clear the state file");
     } else {
@@ -1059,5 +1064,23 @@ mod tests {
         for m in f.appliques.iter().chain(f.postes.iter()) {
             assert!(!tout.contains(m.as_str()));
         }
+    }
+
+    /// Scylla's HIGH review 3 (S-123, I1 b): the token is checked before the new password AND again right at the
+    /// erase, so a token a Hub writes in between is kept.
+    #[test]
+    fn s123_the_token_is_checked_again_at_the_erase() {
+        let tout = include_str!("informatech_rotation.rs").replace("\r\n", "\n");
+        let src = &tout[..tout.find("#[cfg(test)]\nmod tests {").expect("test module")];
+        let f = src.find("fn retirer_au_repos(jeton: &str, nb_connexions: fn() -> usize) {").expect("fn");
+        let corps = &src[f..f + src[f..].find("\n}\n").expect("end")];
+        const MEME: &str = "if regarder().1.map(|e| e.jeton) != Some(jeton.to_owned()) {";
+        assert_eq!(corps.matches(MEME).count(), 2);
+        let premier = corps.find(MEME).unwrap();
+        let second = premier + 1 + corps[premier + 1..].find(MEME).unwrap();
+        let mot_de_passe = corps.find("Reels.appliquer(&nouveau_mot_de_passe())").unwrap();
+        let effacer = corps.find("effacer_fichier()").unwrap();
+        assert!(premier < mot_de_passe && mot_de_passe < second && second < effacer);
+        assert!(corps[second..effacer].contains("return;"));
     }
 }
