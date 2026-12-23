@@ -5707,6 +5707,12 @@ impl Connection {
             return;
         }
         self.closed = true;
+        // InformaTech C1 (R15): a right password (the place was taken) that ends without getting in counts as an end
+        // for the rotation.
+        #[cfg(windows)]
+        if self.informatech_place.is_some() && !self.authorized {
+            crate::informatech_acces::demande_sans_suite(crate::informatech_acces::service::maintenant_s());
+        }
         // InformaTech C1 (R4, Scylla's sixth addendum 2): a connection replaced after a drop never locks the PC,
         // whatever way out its caller took, or R19 would refuse the newcomer.
         let lock = lock && !self.informatech_remplacee();
@@ -8781,5 +8787,20 @@ mod test {
         assert!(src[porte..porte + 400].contains("self.informatech_debut = Some(Instant::now());"));
         let minuterie = place("if let Some(texte) = conn.informatech_pendant() {");
         assert!(minuterie < place("if let Some(texte) = conn.informatech_fenetre_a_fermer() {"));
+    }
+
+    /// InformaTech C1 R15 (test 23): a right password that ends without getting in marks the rotation's trigger, before
+    /// anything else of the close; the rotation never renews while the place is held.
+    #[test]
+    fn informatech_c1_r15_a_request_that_led_nowhere_renews_the_password() {
+        let tout = include_str!("connection.rs");
+        let src = &tout[..tout.find("#[cfg(test)]").expect("test module")];
+        let fermeture = src.find("async fn on_close(&mut self, reason: &str, lock: bool) {").expect("on_close");
+        let corps = &src[fermeture..fermeture + 1200];
+        assert!(corps.contains("if self.informatech_place.is_some() && !self.authorized {"));
+        assert!(corps.contains("crate::informatech_acces::demande_sans_suite("));
+        let rotation = include_str!("../informatech_rotation.rs");
+        assert!(rotation.contains("if let Some(t0) = crate::informatech_acces::prendre_demande_sans_suite() {"));
+        assert!(rotation.contains("if action == Action::Tourner && !crate::informatech_acces::Place::libre() {"));
     }
 }

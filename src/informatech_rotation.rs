@@ -701,8 +701,17 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
             let t = maintenant();
             if n > 0 {
                 fin_derniere = None;
+                // R15: a connection is open now; its own end will renew the password.
+                let _ = crate::informatech_acces::prendre_demande_sans_suite();
             } else if avant > 0 {
                 fin_derniere = Some(t);
+            } else if fin_derniere.is_none() {
+                // C1 (R15): a right password that ended without a connection counts as an end: a NEW password
+                // GRACE_S after the first such request, never the same one posted again.
+                if let Some(t0) = crate::informatech_acces::prendre_demande_sans_suite() {
+                    journal("a request that led nowhere: new password 3 minutes after it (R15)");
+                    fin_derniere = Some(t0);
+                }
             }
             avant = n;
             let (niveaux, lu) = regarder();
@@ -741,6 +750,11 @@ pub fn demarrer(nb_connexions: fn() -> usize) {
                             }
                         }
                     }
+                }
+                // C1 (R15, I1): never a new password while a request window or a login holds the place; the trigger
+                // stays and fires once it is free.
+                if action == Action::Tourner && !crate::informatech_acces::Place::libre() {
+                    action = Action::Rien;
                 }
                 if action != Action::Rien {
                     if action == Action::Tourner {

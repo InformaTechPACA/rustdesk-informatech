@@ -242,6 +242,23 @@ pub(crate) fn au_repos(r: &Reponse) -> AuRepos {
     }
 }
 
+/// R15: a right password that ended without an open connection (refused, no answer, window lost, the server's
+/// refusal after the password). Only the FIRST one counts until the rotation takes it, so later requests never push the
+/// new password back. « Busy » and « pause » refusals never take the place, so they never set it. Seconds since 1970.
+static DEMANDE_SANS_SUITE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+pub(crate) fn demande_sans_suite(t: u64) {
+    let mut d = DEMANDE_SANS_SUITE.lock().unwrap_or_else(|e| e.into_inner());
+    if d.is_none() {
+        *d = Some(t);
+    }
+}
+
+/// R15: taken by the rotation (it then counts as the end of a connection), or dropped once a connection is open.
+pub(crate) fn prendre_demande_sans_suite() -> Option<u64> {
+    DEMANDE_SANS_SUITE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// R12. Seconds of a monotonic clock. `derniere`: the last confirmation for this connection, None if none yet.
 pub(crate) fn silence_trop_long(derniere: Option<u64>, debut: u64, maintenant: u64) -> bool {
     maintenant.saturating_sub(derniere.unwrap_or(debut).max(debut)) >= SILENCE_MAX_S
@@ -423,6 +440,18 @@ mod tests {
         assert!(!silence_trop_long(Some(1000), 100, 1000 + SILENCE_MAX_S - 1));
         assert!(silence_trop_long(Some(1000), 100, 1000 + SILENCE_MAX_S));
         assert!(!silence_trop_long(Some(10), 100, 100 + SILENCE_MAX_S - 1), "a confirmation before the start counts from the start");
+    }
+
+    #[test]
+    fn r15_the_first_request_that_led_nowhere_counts() {
+        let _seul = SEUL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = prendre_demande_sans_suite();
+        demande_sans_suite(1000);
+        demande_sans_suite(1100);
+        assert_eq!(prendre_demande_sans_suite(), Some(1000), "a later request never pushes it back");
+        assert_eq!(prendre_demande_sans_suite(), None);
+        demande_sans_suite(1200);
+        assert_eq!(prendre_demande_sans_suite(), Some(1200));
     }
 
     #[test]
