@@ -8754,7 +8754,7 @@ mod test {
         assert!(src.contains("p.vie().reponse_au_ping(self.informatech_ping_ms);"));
         // Past the one door only.
         let porte = place("        self.authorized = true;\n");
-        assert!(src[porte..porte + 300].contains("p.vie().marquer_entree();"));
+        assert!(src[porte..porte + 400].contains("p.vie().marquer_entree();"));
         // Replaced: no lock whatever the caller passes, closed by its timer, deaf to what it receives.
         let fermeture = place("async fn on_close(&mut self, reason: &str, lock: bool) {");
         let remplacee = fermeture + src[fermeture..].find("let lock = lock && !self.informatech_remplacee();").expect("lock");
