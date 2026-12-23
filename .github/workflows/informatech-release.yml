@@ -239,6 +239,23 @@ jobs:
               Write-Host "Pilote d'impression ignore."
           }
 
+      # C1 I2b (Scylla 23/12): a non-empty PrivateBuild marks a visible engine (the Hub's moteur_visible, jeton.rs).
+      # No reader compares it as a number yet (lot 0 v3 §6 « No way back » is not written). It must be this tag's
+      # version, or nothing is published.
+      - name: OPMD PrivateBuild is the tag's version (C1 I2b)
+        if: startsWith(github.ref, 'refs/tags/opmd-v')
+        shell: pwsh
+        run: |
+          if ($env:OPMD_VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            Write-Host "::error::OPMD_VERSION '$env:OPMD_VERSION' is not a release version (opmd-vX.Y.Z)."
+            exit 1
+          }
+          $lu = (Get-Item ./rustdesk/rustdesk.exe).VersionInfo.PrivateBuild
+          if ($lu -ne $env:OPMD_VERSION) {
+            Write-Host "::error::rustdesk.exe PrivateBuild is '$lu', not $env:OPMD_VERSION."
+            exit 1
+          }
+
       - name: find Runner.res
         continue-on-error: true
         shell: bash

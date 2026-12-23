@@ -95,6 +95,10 @@ BEGIN
             VALUE "InternalName", "InformaTech" "\0"
             VALUE "LegalCopyright", "InformaTech — basé sur RustDesk © Purslane Tech Pte. Ltd. (AGPL-3.0)" "\0"
             VALUE "OriginalFilename", "InformaTech.exe" "\0"
+/* InformaTech C1 (I2b): our version, set by the build (runner/CMakeLists.txt); read by the kit and the Hub. */
+#ifdef INFORMATECH_VERSION
+            VALUE "PrivateBuild", INFORMATECH_VERSION "\0"
+#endif
             VALUE "ProductName", "InformaTech Assistance" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
