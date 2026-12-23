@@ -919,10 +919,26 @@ mod tests {
         let etape = corps.find("    {informatech_journal_cmd}\n").expect("step");
         assert!(corps.find("    {before_uninstall}\n").unwrap() < etape);
         assert!(etape < corps.find("rd /s /q \\\"{path}\\\"").expect("program folder"));
-        assert!(corps.contains("if vider_journal {"));
+        assert!(corps.contains("let (subkey, path, start_menu, exe_installe) = get_install_info();"));
+        assert!(corps.contains("format!(\"if exist \\\"{exe_installe}\\\" \\\"{exe_installe}\\\" {INFORMATECH_FIN_JOURNAL}\")"), "the installed exe");
+        assert!(!corps.contains("exe_path, INFORMATECH_FIN_JOURNAL"), "never the copy that started --uninstall");
         let main = include_str!("core_main.rs").replace("\r\n", "\n");
         assert!(main.contains("let garder = args.get(1).map(|a| a.as_str()) == Some(platform::INFORMATECH_GARDER_ADRESSES);"));
         assert!(main.contains("platform::uninstall_me(true, garder)"));
+        // Scylla's review points b, c, e: in the step, the service check comes before anything else; the three levels
+        // are checked before the log is read or rewritten; the rewrite is the temporary-file-and-rename one; SYSTEM is
+        // set on the checked file only, after the rename.
+        let j = include_str!("informatech_journal.rs").replace("\r\n", "\n");
+        let debut = j.find("    pub fn fin_a_la_desinstallation() {").expect("step");
+        let etape = &j[debut..debut + j[debut..].find("\n    }\n").expect("end")];
+        let place = |quoi: &str| etape.find(quoi).unwrap_or_else(|| panic!("not found: {quoi}"));
+        let service = place("if crate::platform::is_self_service_running() {");
+        assert!(service < place("let d = dossier()"));
+        let niveaux = place("match (niveau(parent), niveau(&d), niveau(&p)) {");
+        assert!(etape.contains("(Niveau::Fiable, Niveau::Fiable, Niveau::Fiable) => {}"));
+        assert!(niveaux < place("lire(&p)") && niveaux < place("remplacer(&d, &sans_adresses("));
+        assert!(place("remplacer(&d, &sans_adresses(") < place("OsStr::new(\"/setowner\")"));
+        assert!(etape.contains("commande_ok(\"icacls.exe\", &[p.as_os_str(), OsStr::new(\"/setowner\"), OsStr::new(\"*S-1-5-18\"), OsStr::new(\"/L\")])"));
         let flux = include_str!("../.github/workflows/informatech-release.yml");
         assert!(!flux.contains("msbuild") && !flux.contains("OPMD-*.msi"));
     }

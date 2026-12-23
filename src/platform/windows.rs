@@ -1854,7 +1854,7 @@ fn get_before_uninstall(kill_self: bool) -> String {
 /// (`--informatech-fin-journal`), after the service is stopped and deleted and every engine process killed, before
 /// the program folder goes. Only `uninstall_me` asks it, and only for a real removal.
 fn get_uninstall(kill_self: bool, uninstall_printer: bool, vider_journal: bool) -> ResultType<String> {
-    let (subkey, path, start_menu, _) = get_install_info();
+    let (subkey, path, start_menu, exe_installe) = get_install_info();
     let installer_state = get_windows_installer_state(&subkey)?;
     if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
         return Ok(build_msi_uninstall_command(&product_code));
@@ -1865,13 +1865,16 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool, vider_journal: bool) 
 
     let mut uninstall_cert_cmd = "".to_string();
     let mut uninstall_printer_cmd = "".to_string();
-    let mut informatech_journal_cmd = "".to_string();
+    // S-163 (Scylla's review point d): the step runs the INSTALLED exe (InstallLocation, under HKLM, admin-written;
+    // Program Files by default), never the copy that started `--uninstall`, and only if it is still there.
+    let informatech_journal_cmd = if vider_journal {
+        format!("if exist \"{exe_installe}\" \"{exe_installe}\" {INFORMATECH_FIN_JOURNAL}")
+    } else {
+        String::new()
+    };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_path) = exe.to_str() {
             uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
-            if vider_journal {
-                informatech_journal_cmd = format!("\"{}\" {}", exe_path, INFORMATECH_FIN_JOURNAL);
-            }
             if uninstall_printer {
                 uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
             }
