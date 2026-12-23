@@ -2874,21 +2874,25 @@ impl Connection {
             self.send_login_error(INFORMATECH_SANS_JETON).await;
             return false;
         };
-        // P4: « Couper l'accès » was clicked while this login was on its way (its password was the old one): refused
-        // like an access that ended. The place goes back with `place`.
-        if crate::informatech_coupure::coupes() != self.informatech_coupes {
-            service::journal("login refused: the client cut the access meanwhile");
-            self.send_login_error(INFORMATECH_TERMINE).await;
-            return false;
-        }
         // P4 (Scylla's condition 15): a cut of THIS access is still waiting for the server. Refused whatever the count
-        // says: when the cut could neither set a new password nor erase the access's state, the old password and the
+        // says, and BEFORE the count is looked at (her order): the record is dropped only after a mark, so a login
+        // that finds the record gone here then meets that mark at the count below. The other way round, a login
+        // could pass the count, the record be delivered and dropped, and the check here find nothing. Why it exists:
+        // when the cut could neither set a new password nor erase the access's state, the old password and the
         // token are both still here once the marks are past. It ends when the record does: delivered (marked first,
         // then the server's answer refuses) or replaced by a new opening. Residual, accepted (Scylla 23/12): four
         // failures in a row, the new password, the state's erasure, the record's write to disk, then a service
         // restart before delivery, leave no record and no count; the window had said « n'a pas pu être coupé ».
         if crate::informatech_coupure::service::acces_coupe(&jeton) {
             service::journal("login refused: a cut of this access is waiting");
+            self.send_login_error(INFORMATECH_TERMINE).await;
+            return false;
+        }
+        // P4: « Couper l'accès » was clicked while this login was on its way (its password was the old one): refused
+        // like an access that ended. The place goes back with `place`. The LAST check before the server's answer lets
+        // anything in (Scylla): the cut's marks, the one at its delivery included, are all seen here.
+        if crate::informatech_coupure::coupes() != self.informatech_coupes {
+            service::journal("login refused: the client cut the access meanwhile");
             self.send_login_error(INFORMATECH_TERMINE).await;
             return false;
         }

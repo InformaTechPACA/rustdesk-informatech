@@ -1042,7 +1042,9 @@ mod tests {
         let src = source(include_str!("informatech_coupure.rs"));
         assert!(corps(&src, "    pub(crate) fn acces_coupe(jeton: &str) -> bool {\n").contains("coupure_de_cet_acces(en_attente().as_ref(), jeton)"));
         assert!(corps(&src, "    fn en_attente() -> Option<EnAttente> {\n").contains("let m = memoire().clone();\n        m.or_else(lire)"));
-        // The door: its own refusal, after the token is known and before anything lets in, with no count in it.
+        // The door: its own refusal, after the token is known, with no count in it, and BEFORE the count check, which
+        // stays the last check before anything lets in (Scylla 23/12). Only in that order does a login that finds the
+        // record gone also meet the mark made before the record was dropped.
         let tout = source(include_str!("server/connection.rs"));
         let conn = &tout[..tout.find("#[cfg(test)]").expect("test module")];
         let porte = jusqua(conn, "async fn informatech_apres_mot_de_passe(&mut self) -> bool {", "\n    }\n");
@@ -1050,8 +1052,12 @@ mod tests {
         let compte = porte.find("if crate::informatech_coupure::coupes() != self.informatech_coupes {").expect("count");
         let refus = porte.find("        if crate::informatech_coupure::service::acces_coupe(&jeton) {\n").expect("door");
         let entre = porte.find("match entree(&reponse").expect("entry");
-        assert!(jeton < compte && compte < refus && refus < entre, "{porte}");
-        let branche = &porte[refus..entre];
+        assert!(jeton < refus && refus < compte && compte < entre, "{porte}");
+        let branche = &porte[refus..compte];
+        // Nothing but the count's own refusal stands between the count check and the entry.
+        let dernier = &porte[compte..entre];
+        assert_eq!(dernier.matches("return false;").count(), 1, "{dernier}");
+        assert!(!dernier.contains("acces_coupe("), "{dernier}");
         assert!(branche.contains("self.send_login_error(INFORMATECH_TERMINE).await;\n            return false;"), "{branche}");
         assert!(!branche.contains("coupes()"), "whatever the count");
         assert_eq!(porte.matches("acces_coupe(").count(), 1);
