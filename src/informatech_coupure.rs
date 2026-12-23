@@ -9,9 +9,13 @@
 //!   itself: this PC forgets its token, so nothing is rotated or posted for it and every login is refused (I1);
 //! - (b) every incoming connection is closed, (c) and closed again if one came back in between (S-087);
 //! - the window gets its answer here: `coupe` or `non-coupe`, from what is true on this PC only (conditions 3, 8);
-//! - (d) the cut is kept (its own file, memory if the disk refuses) and published for the Hub (condition 9);
+//!   the window's own side adds `sans-reponse` when its wait runs out, which the service never says;
+//! - (d) the cut is kept (its own file, memory if the disk refuses), and published for the Hub only when the answer
+//!   is `coupe` (condition 9, option A): nothing here ever says « cut » of an access this PC did not cut;
 //! - (e) `POST /v1/acces/retirer { jeton }`, sent again every 5 minutes and at each start until a 2xx or a 410, and
 //!   dropped for good as soon as a new opening replaces that access (condition 6).
+//!
+//! While that record waits, the login door refuses the access it names, whatever else failed (condition 15).
 //!
 //! Lower-only by construction (condition 1): the request carries no field; the password, the address and the token
 //! are this service's own. A cut and a stop run one at a time (condition 7).
@@ -46,15 +50,24 @@ pub enum CoupeFaite {
     Coupe,
     /// « L'accès n'a pas pu être coupé. Appelez InformaTech au {tel}. »
     NonCoupe,
+    /// « Coupure non confirmée » (Styx, Yoda 23/12). Never an answer of the service, which keeps the two words above:
+    /// the window's side alone sets it (ipc.rs `informatech_couper_acces`), when its 15 s wait runs out after the
+    /// request left. The cut may be done, still running or failed: the service ends it whatever the pipe does.
+    /// Where the outcome reads afterwards (Scylla's condition 2): the service publishes a cut in the stop's key
+    /// (`coupure`, `coupureAcces`, `coupureEtat`) only when it computed `coupe`; those values there for this access
+    /// mean « cut on this PC ». Not there: the cut did not go through, or this PC held no token, in which case
+    /// nothing is published either and nothing tells the two apart.
+    SansReponse,
 }
 
 impl CoupeFaite {
     /// The word the client app gets (`main_get_common`, key `informatech-couper-acces`). The window reads anything
-    /// else, an empty answer included, as `non-coupe`: it never says « coupé » on a doubt.
+    /// but these three, an empty answer included, as `non-coupe`: it never says « coupé » on a doubt.
     pub(crate) fn mot(self) -> &'static str {
         match self {
             CoupeFaite::Coupe => "coupe",
             CoupeFaite::NonCoupe => "non-coupe",
+            CoupeFaite::SansReponse => "sans-reponse",
         }
     }
 }
@@ -62,7 +75,7 @@ impl CoupeFaite {
 /// Conditions 3, 5 and 8: « coupé » only when the three are true on this PC. `mot_de_passe`: the new password is in
 /// force and on disk. `personne`: no connection, request window or login is left. `oublie`: this service holds no
 /// access any more, so no restart can rotate a password and post it for the access that was cut. The server's answer
-/// and the cut's own file are never part of it (conditions 2, 4).
+/// and the cut's own file are never part of it (conditions 2, 4). Two words only: never `SansReponse`.
 pub(crate) fn coupe_faite(mot_de_passe: bool, personne: bool, oublie: bool) -> CoupeFaite {
     if mot_de_passe && personne && oublie {
         CoupeFaite::Coupe
@@ -81,19 +94,39 @@ pub(crate) fn mot_de_passe_sur_disque(toml: &str) -> Option<Stockage> {
     Some((champ("password"), champ("salt")))
 }
 
+/// Condition 3 (Scylla's final word 3, Argos 3): what one read of the engine's config file gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Disque {
+    /// No such file. Before the change this is « no password before »; after it, nothing persisted.
+    Absent,
+    /// The file is there and does not read or does not parse. Never counted for anything: fail closed.
+    Illisible,
+    Lu(Stockage),
+}
+
+/// Condition 3: only « not found » is an absent file; any other read error, or a text that does not parse, is
+/// `Illisible`.
+pub(crate) fn disque_lu(lecture: std::io::Result<String>) -> Disque {
+    match lecture {
+        Ok(texte) => mot_de_passe_sur_disque(&texte).map_or(Disque::Illisible, Disque::Lu),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Disque::Absent,
+        Err(_) => Disque::Illisible,
+    }
+}
+
 /// Condition 3: the new password counts only if the service took it (`applique`), the storage in memory is a new one,
 /// and the file read back after the change holds a storage that is not the one it held before. A file that does not
 /// read after the change, or that still holds the old storage, means memory only: the old password would be back
-/// after a restart, so this is « not cut ». Before/after on each side: memory and disk need not spell a storage alike.
-pub(crate) fn mot_de_passe_persiste(
-    applique: bool,
-    memoire_avant: &Stockage,
-    memoire_apres: &Stockage,
-    disque_avant: Option<&Stockage>,
-    disque_apres: Option<&Stockage>,
-) -> bool {
+/// after a restart, so this is « not cut ». A file that did not read BEFORE the change proves nothing either (the
+/// store may not have landed over an unknown content): « not cut » too; only a file that did not exist counts as
+/// « none before ». Before/after on each side: memory and disk need not spell a storage alike.
+pub(crate) fn mot_de_passe_persiste(applique: bool, memoire_avant: &Stockage, memoire_apres: &Stockage, disque_avant: &Disque, disque_apres: &Disque) -> bool {
     let en_memoire = applique && !memoire_apres.0.is_empty() && memoire_apres.0 != memoire_avant.0;
-    let sur_disque = disque_apres.is_some_and(|apres| !apres.0.is_empty() && disque_avant.map_or(true, |avant| avant.0 != apres.0));
+    let sur_disque = match (disque_avant, disque_apres) {
+        (Disque::Absent, Disque::Lu(apres)) => !apres.0.is_empty(),
+        (Disque::Lu(avant), Disque::Lu(apres)) => !apres.0.is_empty() && avant.0 != apres.0,
+        _ => false,
+    };
     en_memoire && sur_disque
 }
 
@@ -128,6 +161,11 @@ pub(crate) struct EnAttente {
     pub coupure: Coupure,
     pub url: String,
     pub jeton: String,
+    /// Option A (Scylla's final word 2, Argos 2): the service answered `coupe` for this cut. Only then is the cut
+    /// published, as waiting, at a start, and as delivered. A record of a cut that did not go through on this PC is
+    /// still kept and sent (the server withdraws the access), and nothing is said of it to the Hub.
+    #[serde(default)]
+    pub faite: bool,
 }
 
 /// The file is a few hundred bytes; anything bigger is not ours.
@@ -155,6 +193,14 @@ pub(crate) fn lire_en_attente(octets: &[u8]) -> Option<EnAttente> {
 /// Condition 6: the engine holds the token of another access now: a new opening replaced the one that was cut.
 pub(crate) fn coupure_remplacee(c: &Coupure, jeton: &str) -> bool {
     c.empreinte != empreinte(jeton)
+}
+
+/// Condition 15 (Scylla 23/12, from Argos's point 3): a cut of THIS access is waiting for the server. While it does,
+/// the login door refuses that access whatever the count says: when the new password could not be set and the state
+/// could not be erased, the old password and the token are both still there once the marks are past. It ends with
+/// the record: delivered (the server then refuses the access itself) or replaced by a new opening.
+pub(crate) fn coupure_de_cet_acces(attente: Option<&EnAttente>, jeton: &str) -> bool {
+    attente.is_some_and(|a| !coupure_remplacee(&a.coupure, jeton))
 }
 
 /// `POST /v1/acces/retirer { jeton }`: no `motif`, the client's own cut (Franky 23/12), with the token of the access
@@ -192,15 +238,27 @@ pub(crate) fn tour_decide(c: &Coupure, jeton_present: Option<&str>, dernier_envo
     }
 }
 
+/// Condition 9 (Scylla 3e7ccdd1): what is published as `coupureAcces`. Never the plain SHA-256 of the token, which is
+/// the fingerprint this engine keeps for itself (`Coupure::empreinte`): the first 32 hex digits of
+/// SHA-256("informatech-coupure-acces:" + token). The Hub computes the same from its own token and compares; one
+/// test vector is pinned on both sides (here and in the Hub's card test).
+pub(crate) const PREFIXE_ACCES_PUBLIE: &str = "informatech-coupure-acces:";
+
+pub(crate) fn acces_publie_de(jeton: &str) -> String {
+    let mut e = empreinte(&format!("{PREFIXE_ACCES_PUBLIE}{jeton}"));
+    e.truncate(32);
+    e
+}
+
 /// Condition 9: a published cut names its access (`coupureAcces`). It is removed once the engine holds the token of
 /// another access; with no token, or the same one, it stays, so the Hub can still say who cut.
 pub(crate) fn publication_perimee(acces_publie: Option<&str>, jeton_present: Option<&str>) -> bool {
-    matches!((acces_publie, jeton_present), (Some(a), Some(j)) if a != empreinte(j))
+    matches!((acces_publie, jeton_present), (Some(a), Some(j)) if a != acces_publie_de(j))
 }
 
 /// Condition 9: the cut in `HKLM\SOFTWARE\InformaTech\OPMD-sans-clic`, beside the stop's `etat` and `t`, which are
-/// left as they are. `coupure`: the reference (the Hub's `enAttenteRef`). `coupureAcces`: the SHA-256 of the token of
-/// the access that was cut, so a Hub says « coupé » for that access only (it holds the token and compares).
+/// left as they are. `coupure`: the reference (the Hub's `enAttenteRef`). `coupureAcces`: `acces_publie_de` the token
+/// of the access that was cut, so a Hub says « coupé » for that access only (it holds the token and compares).
 /// `coupureT`: the PC's clock at the cut (REG_QWORD). `coupureEtat`: `en-attente` until the server has it, then
 /// `livree` (the Hub sends `enAttente` only for the first).
 pub(crate) const VALEUR_REFERENCE: &str = "coupure";
@@ -286,7 +344,8 @@ pub(crate) mod service {
     }
 
     /// The cut itself, under `SERIE`. The order is the ruling's (condition 2) and each step is attempted whatever
-    /// the others did. The answer is fixed after (c), before the file and the server.
+    /// the others did. The answer is fixed after (c), before the file and the server; the last statement before it
+    /// is given back is a mark (condition 14).
     fn couper_ici() -> CoupeFaite {
         // The access this cut is for, read before anything is forgotten. None: no token here, or not trusted.
         let acces = crate::informatech_rotation::acces();
@@ -304,15 +363,16 @@ pub(crate) mod service {
         marquer();
         let personne = fermer_connexions();
         let fait = coupe_faite(mot_de_passe, personne, oublie);
-        journal(match fait {
-            CoupeFaite::Coupe => "the client cut the access on this PC",
-            CoupeFaite::NonCoupe => "the client's cut did not go through on this PC",
-        });
+        journal(if fait == CoupeFaite::Coupe { "the client cut the access on this PC" } else { "the client's cut did not go through on this PC" });
         // (d), then (e) on a thread of its own: the window never waits on the server.
         if let Some((url, jeton)) = acces {
-            let attente = garder(url, jeton);
+            let attente = garder(url, jeton, fait);
             std::thread::spawn(move || envoyer_et_ranger(&attente));
         }
+        // Condition 14 (Argos 1): a fourth mark, once the record is kept and still under the lock. A rotation turn
+        // that began after the third mark read that count and saw no waiting cut yet (memory is set in `garder`
+        // only): this mark makes its password and its state fall, as the earlier ones do for the turns before.
+        marquer();
         fait
     }
 
@@ -320,11 +380,11 @@ pub(crate) mod service {
     /// one, then read back (condition 3).
     fn changer_mot_de_passe() -> bool {
         use hbb_common::config::Config;
-        let sur_disque = || std::fs::read_to_string(Config::file()).ok().and_then(|t| mot_de_passe_sur_disque(&t));
+        let sur_disque = || disque_lu(std::fs::read_to_string(Config::file()));
         let (memoire_avant, disque_avant) = (Config::get_local_permanent_password_storage_and_salt(), sur_disque());
         let applique = Config::set_permanent_password(&crate::common::informatech_mot_de_passe_aleatoire());
         let (memoire_apres, disque_apres) = (Config::get_local_permanent_password_storage_and_salt(), sur_disque());
-        let persiste = mot_de_passe_persiste(applique, &memoire_avant, &memoire_apres, disque_avant.as_ref(), disque_apres.as_ref());
+        let persiste = mot_de_passe_persiste(applique, &memoire_avant, &memoire_apres, &disque_avant, &disque_apres);
         if !persiste {
             journal("the new password is not both in force and on disk");
         }
@@ -361,21 +421,28 @@ pub(crate) mod service {
         }
     }
 
-    /// (d): the cut is kept for the retry, in memory whatever the disk says (condition 4), and published for the Hub
-    /// (condition 9). A cut of this same access already waiting keeps its reference: one per cut the server has not had.
-    fn garder(url: String, jeton: String) -> EnAttente {
+    /// (d): the cut is kept for the retry, in memory whatever the disk says (condition 4). A cut of this same access
+    /// already waiting keeps its reference: one per cut the server has not had. Option A (condition 9): it is
+    /// published for the Hub only when this cut's answer is `coupe`; on `non-coupe` nothing is claimed, and what an
+    /// earlier cut published is taken back: the Hub keeps the open card while the record and its retry go on.
+    fn garder(url: String, jeton: String, fait: CoupeFaite) -> EnAttente {
         let e = empreinte(&jeton);
+        let faite = fait == CoupeFaite::Coupe;
         let a = {
             let _f = verrou_fichier();
             let deja = en_attente().filter(|d| d.coupure.empreinte == e);
-            let a = deja.unwrap_or_else(|| EnAttente { coupure: Coupure { reference: nouvelle_reference(), t: maintenant_s(), empreinte: e }, url, jeton });
+            let a = EnAttente { faite, ..deja.unwrap_or_else(|| EnAttente { coupure: Coupure { reference: nouvelle_reference(), t: maintenant_s(), empreinte: e }, url, jeton, faite }) };
             *memoire() = Some(a.clone());
             if !ecrire(Some(&a)) {
                 journal("the cut could not be written: it is sent again while this service runs only");
             }
             a
         };
-        publier(&a.coupure, ETAT_EN_ATTENTE);
+        if a.faite {
+            publier(&a, ETAT_EN_ATTENTE);
+        } else {
+            retirer_publication();
+        }
         a
     }
 
@@ -385,10 +452,12 @@ pub(crate) mod service {
         m.or_else(lire)
     }
 
-    /// For the rotation: the client cut the access of this token and the server has not had it yet. Only reached when
-    /// the state could not be erased at the cut: nothing is rotated, posted or asked for that access.
+    /// For the rotation and the login door (condition 15): the client cut the access of this token and the server
+    /// has not had it yet. Memory, else the file. Only reached when the state could not be erased at the cut: nothing
+    /// is rotated, posted or asked for that access, and no login gets in with it. `MEMOIRE` is the one lock taken,
+    /// and it is released before the file is read.
     pub(crate) fn acces_coupe(jeton: &str) -> bool {
-        en_attente().is_some_and(|a| !coupure_remplacee(&a.coupure, jeton))
+        coupure_de_cet_acces(en_attente().as_ref(), jeton)
     }
 
     /// For the rotation: runs `f` only if no cut was marked since `coupes_avant` was read, under the cut's lock. None
@@ -436,13 +505,14 @@ pub(crate) mod service {
 
     /// Condition 9: written by this SYSTEM service only, in the stop's key, created the same way: under
     /// HKLM\SOFTWARE with inherited rights, so users read it and only SYSTEM and Administrators write it. No DACL is
-    /// ever set here.
-    fn publier(c: &Coupure, etat: &'static str) {
+    /// ever set here. Called only for a cut this PC went through (`faite`, option A); `coupureAcces` is never the
+    /// engine's own fingerprint of the token.
+    fn publier(a: &EnAttente, etat: &'static str) {
         use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
         let ecrit = RegKey::predef(HKEY_LOCAL_MACHINE).create_subkey(crate::informatech_acces::service::CLE_SANS_CLIC).and_then(|(cle, _)| {
-            cle.set_value(VALEUR_REFERENCE, &c.reference)?;
-            cle.set_value(VALEUR_ACCES, &c.empreinte)?;
-            cle.set_value(VALEUR_T, &c.t)?;
+            cle.set_value(VALEUR_REFERENCE, &a.coupure.reference)?;
+            cle.set_value(VALEUR_ACCES, &acces_publie_de(&a.jeton))?;
+            cle.set_value(VALEUR_T, &a.coupure.t)?;
             cle.set_value(VALEUR_ETAT, &etat)
         });
         if ecrit.is_err() {
@@ -491,7 +561,7 @@ pub(crate) mod service {
     }
 
     /// (e), and conditions 6 and 13: once the server has it, the record is dropped (only if it is still this cut), so
-    /// nothing is sent twice, and the publication says `livree`.
+    /// nothing is sent twice, and the publication says `livree` (option A: only of a cut this PC went through).
     fn envoyer_et_ranger(a: &EnAttente) {
         *dernier_envoi() = Some(maintenant_s());
         if !envoyer(a) {
@@ -501,8 +571,13 @@ pub(crate) mod service {
         journal("the cut is delivered to the server");
         let meme = {
             let _f = verrou_fichier();
-            let meme = en_attente().is_some_and(|d| d.coupure.reference == a.coupure.reference);
-            if meme {
+            let meme = en_attente().filter(|d| d.coupure.reference == a.coupure.reference);
+            if meme.is_some() {
+                // Condition 15 (Scylla 23/12): marked BEFORE the record goes. From here the door no longer refuses
+                // by the record and trusts the server's answer: a login that read its count before this mark is
+                // refused by the count, one that read it after asked the server after it had the cut. No `SERIE`
+                // here: this holds the file lock, and the cut takes `SERIE` first.
+                marquer();
                 *memoire() = None;
                 if !ecrire(None) {
                     journal("the delivered cut could not be removed from disk");
@@ -510,8 +585,8 @@ pub(crate) mod service {
             }
             meme
         };
-        if meme {
-            publier(&a.coupure, ETAT_LIVREE);
+        if let Some(d) = meme.filter(|d| d.faite) {
+            publier(&d, ETAT_LIVREE);
         }
     }
 
@@ -530,12 +605,13 @@ pub(crate) mod service {
         retirer_publication();
     }
 
-    /// Condition 9, at each service start: a waiting cut is published again only while its access is still the one
-    /// this PC last had (no token now, or the same one). The first `tour` drops the rest.
+    /// Condition 9, at each service start: a waiting cut is published again only if this PC went through it (option
+    /// A) and while its access is still the one this PC last had (no token now, or the same one). The first `tour`
+    /// drops the rest.
     pub(crate) fn publier_au_demarrage(jeton_present: Option<&str>) {
         if let Some(a) = en_attente() {
-            if tour_decide(&a.coupure, jeton_present, None, maintenant_s()) != Tour::Abandonner {
-                publier(&a.coupure, ETAT_EN_ATTENTE);
+            if a.faite && tour_decide(&a.coupure, jeton_present, None, maintenant_s()) != Tour::Abandonner {
+                publier(&a, ETAT_EN_ATTENTE);
             }
         }
     }
@@ -606,9 +682,30 @@ mod tests {
         // The client side asks with the empty variant and reads the answer's variant only.
         let client = jusqua(&ipc, "pub async fn informatech_couper_acces() -> crate::informatech_coupure::CoupeFaite {", "\n}\n");
         assert!(client.contains("c.send(&Data::InformatechCouper).await"));
-        assert!(client.contains("Ok(Some(Data::InformatechCoupeFaite(fait))) => return fait,"));
-        // The words the window reads, and the key it asks with.
-        assert_eq!([CoupeFaite::Coupe.mot(), CoupeFaite::NonCoupe.mot()], ["coupe", "non-coupe"]);
+        assert!(client.contains("Some(Ok(Some(Data::InformatechCoupeFaite(fait)))) => return fait,"));
+        // The words the window reads, and the key it asks with. Three words, each its own (Yoda 23/12).
+        assert_eq!([CoupeFaite::Coupe.mot(), CoupeFaite::NonCoupe.mot(), CoupeFaite::SansReponse.mot()], ["coupe", "non-coupe", "sans-reponse"]);
+        assert!(CoupeFaite::SansReponse != CoupeFaite::Coupe && CoupeFaite::SansReponse != CoupeFaite::NonCoupe);
+        // « sans-reponse » is the window's side alone, and only once the request left and its wait ran out: no service
+        // and a pipe error before, at or after the send all stay « not cut ».
+        let pas_de_service = client.find("let Ok(mut c) = connect(1_000, \"\").await else {\n        return CoupeFaite::NonCoupe;").expect("no service");
+        let envoi = client.find("if c.send(&Data::InformatechCouper).await.is_err() {\n        return CoupeFaite::NonCoupe;").expect("send");
+        let attente = client.find("match c.next_timeout2(reste.as_millis().max(1) as u64).await {").expect("wait");
+        let casse = client.find("Some(Err(_)) => return CoupeFaite::NonCoupe,").expect("pipe error");
+        let ecoule = client.find("None => break,").expect("wait over");
+        let sans = client.find("CoupeFaite::SansReponse").expect("third word");
+        assert!(pas_de_service < envoi && envoi < attente && attente < casse && casse < ecoule && ecoule < sans, "{client}");
+        assert!(client.trim_end().ends_with("    }\n    CoupeFaite::SansReponse"), "the wait running out is the one way to it");
+        assert_eq!(client.matches("SansReponse").count(), 1);
+        // The service keeps two words: its rule never gives the third, its handler falls back on « not cut », and
+        // nothing of the service's side names the third.
+        for (m, p, o) in [(false, false, false), (false, false, true), (false, true, false), (false, true, true), (true, false, false), (true, false, true), (true, true, false), (true, true, true)] {
+            assert_ne!(coupe_faite(m, p, o), CoupeFaite::SansReponse, "{m} {p} {o}");
+        }
+        assert_eq!(ipc.matches("CoupeFaite::SansReponse").count(), 1, "only in the window's wait");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests {").expect("tests")];
+        assert_eq!(code.matches("CoupeFaite::SansReponse").count(), 1, "its word, nothing else");
+        assert!(code.contains("            CoupeFaite::SansReponse => \"sans-reponse\","));
         let ffi = source(include_str!("flutter_ffi.rs"));
         let cle = jusqua(&ffi, "} else if key == \"informatech-couper-acces\" {", "} else if key == \"informatech-version\" {");
         assert!(cle.contains("return crate::ipc::informatech_couper_acces().mot().to_owned();"));
@@ -628,13 +725,18 @@ mod tests {
         let b = place("let _ = fermer_connexions();");
         let cc = place("let personne = fermer_connexions();");
         let reponse = place("let fait = coupe_faite(mot_de_passe, personne, oublie);");
-        let d = place("let attente = garder(url, jeton);");
+        let d = place("let attente = garder(url, jeton, fait);");
         let e = place("std::thread::spawn(move || envoyer_et_ranger(&attente));");
         assert!(a < autres && autres < b && b < cc && cc < reponse && reponse < d && d < e, "{c}");
-        // Marked before and after the new password, and again before the second close.
+        // Marked before and after the new password, again before the second close, and (condition 14, Argos 1) once
+        // more after the record is kept: the last statement before the answer is given back, still under the lock.
         let marques: Vec<usize> = c.match_indices("marquer();").map(|(i, _)| i).collect();
-        assert_eq!(marques.len(), 3);
+        assert_eq!(marques.len(), 4);
         assert!(marques[0] < a && a < marques[1] && marques[1] < b && b < marques[2] && marques[2] < cc);
+        assert!(d < marques[3] && e < marques[3], "after the record is kept");
+        assert!(c.trim_end().ends_with("        marquer();\n        fait"), "{c}");
+        let verrou = corps(&src, "    pub(crate) fn couper() -> CoupeFaite {\n");
+        assert!(verrou.find("let _un = serie();").expect("lock") < verrou.find("let fait = couper_ici();").expect("cut"), "the whole cut under the lock");
         // The token is read before anything is forgotten, and no step is skipped on another's failure.
         assert!(place("let acces = crate::informatech_rotation::acces();") < marques[0]);
         assert!(!c.contains("return") && !c.contains('?'), "{c}");
@@ -659,20 +761,37 @@ mod tests {
     fn condition_3_the_new_password_is_read_back_from_disk() {
         let s = |p: &str| (p.to_owned(), "sel".to_owned());
         let (vieux, neuf) = (s("00AAAA"), s("00BBBB"));
+        let lu = |x: &Stockage| Disque::Lu(x.clone());
         // In force and on disk.
-        assert!(mot_de_passe_persiste(true, &vieux, &neuf, Some(&vieux), Some(&neuf)));
+        assert!(mot_de_passe_persiste(true, &vieux, &neuf, &lu(&vieux), &lu(&neuf)));
         // Memory and disk need not spell a storage alike: each side is compared with itself.
-        assert!(mot_de_passe_persiste(true, &vieux, &neuf, Some(&s("00XXXX")), Some(&s("00YYYY"))));
+        assert!(mot_de_passe_persiste(true, &vieux, &neuf, &lu(&s("00XXXX")), &lu(&s("00YYYY"))));
         // No password and no file before: the new one counts.
-        assert!(mot_de_passe_persiste(true, &s(""), &neuf, None, Some(&neuf)));
-        // Memory only: the disk still holds the old storage, or does not read after the change.
-        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, Some(&vieux), Some(&vieux)), "disk unchanged");
-        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, Some(&vieux), None), "disk unreadable");
-        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, Some(&vieux), Some(&s(""))), "no password on disk");
+        assert!(mot_de_passe_persiste(true, &s(""), &neuf, &Disque::Absent, &lu(&neuf)));
+        // Memory only: the disk still holds the old storage, does not read after the change, or is gone.
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &lu(&vieux), &lu(&vieux)), "disk unchanged");
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &lu(&vieux), &Disque::Illisible), "disk unreadable");
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &lu(&vieux), &Disque::Absent), "no file after");
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &lu(&vieux), &lu(&s(""))), "no password on disk");
+        // Read back, fail closed (Scylla's final word 3, Argos 3): a file that was there and did not read BEFORE the
+        // change proves nothing, whatever it holds after; only a file that did not exist is « none before ».
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &Disque::Illisible, &lu(&neuf)), "unreadable before");
+        assert!(!mot_de_passe_persiste(true, &s(""), &neuf, &Disque::Illisible, &lu(&neuf)), "unreadable before, no password in memory");
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &Disque::Illisible, &Disque::Illisible));
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &Disque::Absent, &Disque::Absent));
+        assert!(!mot_de_passe_persiste(true, &vieux, &neuf, &Disque::Absent, &lu(&s(""))));
         // Not taken by the service (changing the password is disabled), or memory unchanged.
-        assert!(!mot_de_passe_persiste(false, &vieux, &neuf, Some(&vieux), Some(&neuf)));
-        assert!(!mot_de_passe_persiste(true, &vieux, &vieux, Some(&vieux), Some(&neuf)));
-        assert!(!mot_de_passe_persiste(true, &vieux, &s(""), Some(&vieux), Some(&neuf)));
+        assert!(!mot_de_passe_persiste(false, &vieux, &neuf, &lu(&vieux), &lu(&neuf)));
+        assert!(!mot_de_passe_persiste(true, &vieux, &vieux, &lu(&vieux), &lu(&neuf)));
+        assert!(!mot_de_passe_persiste(true, &vieux, &s(""), &lu(&vieux), &lu(&neuf)));
+        // One read of the file: « not found » alone is an absent file.
+        use std::io::{Error, ErrorKind};
+        assert_eq!(disque_lu(Err(Error::from(ErrorKind::NotFound))), Disque::Absent);
+        for autre in [ErrorKind::PermissionDenied, ErrorKind::InvalidData, ErrorKind::Other, ErrorKind::TimedOut] {
+            assert_eq!(disque_lu(Err(Error::from(autre))), Disque::Illisible, "{autre:?}");
+        }
+        assert_eq!(disque_lu(Ok("password = '00BB".to_owned())), Disque::Illisible, "does not parse");
+        assert_eq!(disque_lu(Ok("password = '00BBBB'\nsalt = 'sel'\n".to_owned())), lu(&neuf));
         // The file's text.
         let fichier = "enc_id = '00abc'\npassword = '00BBBB'\nsalt = 'sel'\nkey_confirmed = true\n\n[keys_confirmed]\nrs-ny = true\n";
         assert_eq!(mot_de_passe_sur_disque(fichier), Some(neuf.clone()));
@@ -682,7 +801,9 @@ mod tests {
         // By source: read before and after, around the one change, from the engine's own config file.
         let src = source(include_str!("informatech_coupure.rs"));
         let c = corps(&src, "    fn changer_mot_de_passe() -> bool {\n");
-        assert!(c.contains("std::fs::read_to_string(Config::file())"));
+        assert!(c.contains("let sur_disque = || disque_lu(std::fs::read_to_string(Config::file()));"));
+        assert!(c.contains("mot_de_passe_persiste(applique, &memoire_avant, &memoire_apres, &disque_avant, &disque_apres)"));
+        assert!(!c.contains(".ok()"), "a read error is never turned into « no file »");
         let avant = c.find("let (memoire_avant, disque_avant) =").expect("before");
         let change = c.find("Config::set_permanent_password(").expect("change");
         let apres = c.find("let (memoire_apres, disque_apres) =").expect("after");
@@ -769,7 +890,7 @@ mod tests {
         // The request carries the token of the access that was cut, and nothing else (no motif: the client's cut).
         assert_eq!(corps_retirer("tok-A"), serde_json::json!({ "jeton": "tok-A" }));
         // The record holds that token and its address; one that is not ours starts nothing.
-        let a = EnAttente { coupure: c.clone(), url: "https://informatech-hub.example".into(), jeton: "tok-A".into() };
+        let a = EnAttente { coupure: c.clone(), url: "https://informatech-hub.example".into(), jeton: "tok-A".into(), faite: true };
         assert_eq!(lire_en_attente(&octets_en_attente(&a)), Some(a.clone()));
         assert!(octets_en_attente(&a).len() < MAX_FICHIER);
         let autre_jeton = EnAttente { jeton: "tok-B".into(), ..a.clone() };
@@ -783,8 +904,12 @@ mod tests {
             assert_eq!(lire_en_attente(octets), None, "{}", String::from_utf8_lossy(octets));
         }
         assert_eq!(lire_en_attente(&vec![b' '; MAX_FICHIER + 1]), None, "too big");
+        // A record written before `faite` existed reads as a cut that did not go through: nothing is published for it.
+        let ancien = br#"{"coupure":{"reference":"0123456789abcdef","t":1766400000,"empreinte":"717876b49cd1155c2f9dc247c7438b0ba82066a6ea71ae5a069f506bb52c7f8e"},"url":"https://informatech-hub.example","jeton":"tok-A"}"#;
+        assert_eq!(lire_en_attente(ancien), Some(EnAttente { faite: false, ..a.clone() }));
+        assert_eq!(lire_en_attente(&octets_en_attente(&EnAttente { faite: false, ..a.clone() })).map(|x| x.faite), Some(false));
         // The published cut names its access: removed once another token is held, kept with none or the same.
-        let publie = empreinte("tok-A");
+        let publie = acces_publie_de("tok-A");
         assert!(publication_perimee(Some(&publie), Some("tok-B")));
         assert!(!publication_perimee(Some(&publie), Some("tok-A")));
         assert!(!publication_perimee(Some(&publie), None));
@@ -793,7 +918,11 @@ mod tests {
         let src = source(include_str!("informatech_coupure.rs"));
         for f in ["    pub(crate) fn tour(jeton_present: Option<&str>) {\n", "    pub(crate) fn publier_au_demarrage(jeton_present: Option<&str>) {\n", "    fn abandonner(a: &EnAttente) {\n", "    fn envoyer_et_ranger(a: &EnAttente) {\n"] {
             let c = corps(&src, f);
-            assert!(!c.contains("mot_de_passe") && !c.contains("password") && !c.contains("marquer()"), "{f}");
+            assert!(!c.contains("mot_de_passe") && !c.contains("password"), "{f}");
+        }
+        // No mark there either, but the one at delivery (condition 15, pinned in its own test).
+        for f in ["    pub(crate) fn tour(jeton_present: Option<&str>) {\n", "    pub(crate) fn publier_au_demarrage(jeton_present: Option<&str>) {\n", "    fn abandonner(a: &EnAttente) {\n"] {
+            assert!(!corps(&src, f).contains("marquer()"), "{f}");
         }
         assert!(!corps(&src, "    fn abandonner(a: &EnAttente) {\n").contains("envoyer"));
         // The record is dropped only if it is still this cut's.
@@ -826,7 +955,7 @@ mod tests {
         let src = source(include_str!("informatech_coupure.rs"));
         assert!(src.contains("use hbb_common::rand::{rngs::OsRng, RngCore};\n    let mut b = [0u8; 8];\n    OsRng.fill_bytes(&mut b);"));
         // A cut of the same access still waiting keeps its reference.
-        assert!(corps(&src, "    fn garder(url: String, jeton: String) -> EnAttente {\n").contains("let deja = en_attente().filter(|d| d.coupure.empreinte == e);"));
+        assert!(corps(&src, "    fn garder(url: String, jeton: String, fait: CoupeFaite) -> EnAttente {\n").contains("let deja = en_attente().filter(|d| d.coupure.empreinte == e);"));
     }
 
     /// Condition 7: one at a time, a cut or a stop, in the service; a second click gets the first one's answer.
@@ -865,11 +994,105 @@ mod tests {
         assert!(!valeurs.contains(&"etat") && !valeurs.contains(&"t"), "never the stop's values");
         assert_eq!([ETAT_EN_ATTENTE, ETAT_LIVREE], ["en-attente", "livree"]);
         // Published as waiting at the cut and at a start, as delivered once the server has it, removed on a new opening.
-        assert!(corps(&src, "    fn garder(url: String, jeton: String) -> EnAttente {\n").contains("publier(&a.coupure, ETAT_EN_ATTENTE);"));
-        assert!(corps(&src, "    pub(crate) fn publier_au_demarrage(jeton_present: Option<&str>) {\n").contains("!= Tour::Abandonner {\n                publier(&a.coupure, ETAT_EN_ATTENTE);"));
-        assert!(corps(&src, "    fn envoyer_et_ranger(a: &EnAttente) {\n").contains("publier(&a.coupure, ETAT_LIVREE);"));
+        // Option A (Scylla's final word 2, Argos 2): each of the three only for a cut this PC went through; on
+        // « not cut » nothing is claimed, and what an earlier cut published is taken back.
+        let garde = corps(&src, "    fn garder(url: String, jeton: String, fait: CoupeFaite) -> EnAttente {\n");
+        assert!(garde.contains("let faite = fait == CoupeFaite::Coupe;"));
+        assert!(garde.contains("        if a.faite {\n            publier(&a, ETAT_EN_ATTENTE);\n        } else {\n            retirer_publication();\n        }\n"), "{garde}");
+        assert_eq!(garde.matches("publier(").count(), 1);
+        assert!(corps(&src, "    pub(crate) fn publier_au_demarrage(jeton_present: Option<&str>) {\n").contains("if a.faite && tour_decide(&a.coupure, jeton_present, None, maintenant_s()) != Tour::Abandonner {\n                publier(&a, ETAT_EN_ATTENTE);"));
+        let range = corps(&src, "    fn envoyer_et_ranger(a: &EnAttente) {\n");
+        assert!(range.contains("        if let Some(d) = meme.filter(|d| d.faite) {\n            publier(&d, ETAT_LIVREE);"), "{range}");
+        assert_eq!(code.matches("publier(&").count(), 3, "the cut, a start, the delivery: each under `faite`");
         assert!(corps(&src, "    fn abandonner(a: &EnAttente) {\n").contains("retirer_publication();"));
+        // The record and its retry go on whatever the answer was: kept before anything is published, sent by the cut.
+        assert!(garde.find("*memoire() = Some(a.clone());").expect("kept") < garde.find("if a.faite {").expect("published"));
+        let coupe = corps(&src, "    fn couper_ici() -> CoupeFaite {\n");
+        assert!(coupe.contains("            let attente = garder(url, jeton, fait);\n            std::thread::spawn(move || envoyer_et_ranger(&attente));"));
+        // `coupureAcces` is never the engine's own fingerprint of the token (Scylla 3e7ccdd1): the first 32 hex digits
+        // of SHA-256("informatech-coupure-acces:" + token). THE SHARED VECTOR, pinned in the Hub's card test too.
+        assert_eq!(PREFIXE_ACCES_PUBLIE, "informatech-coupure-acces:");
+        assert_eq!(acces_publie_de("tok-A"), "fd1f97749631814e99f9e654d3e7526f");
+        assert_eq!(acces_publie_de("tok-B"), "8e4e17af075e8858f85e7531d225beda");
+        assert_eq!(empreinte("tok-A"), "717876b49cd1155c2f9dc247c7438b0ba82066a6ea71ae5a069f506bb52c7f8e", "the internal one");
+        assert!(!empreinte("tok-A").contains(&acces_publie_de("tok-A")) && !empreinte("tok-A").starts_with(&acces_publie_de("tok-A")[..8]));
+        let publie = corps(&src, "    fn publier(a: &EnAttente, etat: &'static str) {\n");
+        assert!(publie.contains("cle.set_value(VALEUR_ACCES, &acces_publie_de(&a.jeton))?;"));
+        assert!(!publie.contains("empreinte"), "the record's fingerprint is never published");
         let rotation = source(include_str!("informatech_rotation.rs"));
         assert!(rotation.contains("crate::informatech_coupure::service::publier_au_demarrage(regarder().1.as_ref().map(|e| e.jeton.as_str()));"));
+    }
+    fn en_attente_de(jeton: &str) -> EnAttente {
+        EnAttente { coupure: coupure(jeton), url: "https://informatech-hub.example".into(), jeton: jeton.into(), faite: false }
+    }
+
+    /// Condition 15 (Scylla 23/12, from Argos's point 3): while a cut of an access waits for the server, the login
+    /// door refuses that access whatever the count says, until the record is delivered or a new opening replaces it.
+    #[test]
+    fn condition_15_the_door_refuses_while_a_cut_of_that_access_waits() {
+        // By value: the rule knows no count at all. A record of tok-A refuses tok-A, went through on this PC or not.
+        let a = en_attente_de("tok-A");
+        assert!(coupure_de_cet_acces(Some(&a), "tok-A"));
+        assert!(coupure_de_cet_acces(Some(&EnAttente { faite: true, ..a.clone() }), "tok-A"));
+        // A new opening replaced the access: its token gets in.
+        assert!(!coupure_de_cet_acces(Some(&a), "tok-B"));
+        // No record: nothing to refuse with.
+        assert!(!coupure_de_cet_acces(None, "tok-A"));
+        // By source: memory, else the file.
+        let src = source(include_str!("informatech_coupure.rs"));
+        assert!(corps(&src, "    pub(crate) fn acces_coupe(jeton: &str) -> bool {\n").contains("coupure_de_cet_acces(en_attente().as_ref(), jeton)"));
+        assert!(corps(&src, "    fn en_attente() -> Option<EnAttente> {\n").contains("let m = memoire().clone();\n        m.or_else(lire)"));
+        // The door: its own refusal, after the token is known and before anything lets in, with no count in it.
+        let tout = source(include_str!("server/connection.rs"));
+        let conn = &tout[..tout.find("#[cfg(test)]").expect("test module")];
+        let porte = jusqua(conn, "async fn informatech_apres_mot_de_passe(&mut self) -> bool {", "\n    }\n");
+        let jeton = porte.find("let Some((jeton, reponse)) = demande else {").expect("token");
+        let compte = porte.find("if crate::informatech_coupure::coupes() != self.informatech_coupes {").expect("count");
+        let refus = porte.find("        if crate::informatech_coupure::service::acces_coupe(&jeton) {\n").expect("door");
+        let entre = porte.find("match entree(&reponse").expect("entry");
+        assert!(jeton < compte && compte < refus && refus < entre, "{porte}");
+        let branche = &porte[refus..entre];
+        assert!(branche.contains("self.send_login_error(INFORMATECH_TERMINE).await;\n            return false;"), "{branche}");
+        assert!(!branche.contains("coupes()"), "whatever the count");
+        assert_eq!(porte.matches("acces_coupe(").count(), 1);
+        // The mark at delivery (Scylla's ruling on the limit): exactly one, only when the record dropped is still
+        // this cut's, BEFORE it goes, and without the cut's lock (this holds the file lock; the cut takes `SERIE` first).
+        let range = corps(&src, "    fn envoyer_et_ranger(a: &EnAttente) {\n");
+        assert_eq!(range.matches("marquer();").count(), 1);
+        let meme = range.find("if meme.is_some() {").expect("still this cut");
+        let marque = range.find("marquer();").expect("mark");
+        let oubli = range.find("*memoire() = None;").expect("dropped");
+        assert!(range.find("let _f = verrou_fichier();").expect("file lock") < meme && meme < marque && marque < oubli, "{range}");
+        assert!(!range.contains("serie()"), "no lock cycle");
+        assert!(range.find("if !envoyer(a) {").expect("sent") < meme, "marked only once the server has it");
+        // The residual is written where the door is.
+        assert!(porte.contains("Residual, accepted (Scylla 23/12)"));
+    }
+
+    /// Yoda's ruling (23/12), Sanji's « Fermer » during « Coupure… »: once the service holds the request it ends the
+    /// cut whatever the pipe does. The pipe is not read while the handler runs, the handler waits for the cut before
+    /// it tries to answer, a dead pipe is ignored, and the cut's answer is recorded before it is given back.
+    #[test]
+    fn the_cut_ends_whatever_the_pipe_does() {
+        let ipc = source(include_str!("ipc.rs"));
+        // The service's per-connection task: one message, then the handler, awaited with nothing racing it.
+        let boucle = jusqua(&ipc, "                            match stream.next().await {", "                                Ok(None) => {");
+        assert!(boucle.trim_end().ends_with("handle(data, &mut stream).await;\n                                }"), "{boucle}");
+        assert!(!boucle.contains("select!") && !boucle.contains("timeout("), "{boucle}");
+        // The handler: the cut on a blocking thread (a started one cannot be aborted), awaited, THEN the answer.
+        let poignee = jusqua(&ipc, "Data::InformatechCouper => {", "\n        }\n");
+        let coupe = poignee.find("tokio::task::spawn_blocking(crate::informatech_coupure::service::couper)").expect("cut");
+        let attendue = poignee.find(".await").expect("awaited");
+        let reponse = poignee.find("allow_err!(stream.send(&Data::InformatechCoupeFaite(fait)).await);").expect("answer");
+        assert!(coupe < attendue && attendue < reponse, "{poignee}");
+        assert!(!poignee.contains("stream.next") && !poignee.contains("select!") && !poignee.contains("timeout"), "{poignee}");
+        // The answer is kept by the service before `couper` gives it back: a later click reads it, pipe or no pipe.
+        let src = source(include_str!("informatech_coupure.rs"));
+        let c = corps(&src, "    pub(crate) fn couper() -> CoupeFaite {\n");
+        assert!(c.find("let fait = couper_ici();").expect("cut") < c.find("*faites() = (n.wrapping_add(1), fait);").expect("kept"));
+        assert!(c.trim_end().ends_with("*faites() = (n.wrapping_add(1), fait);\n        fait"), "{c}");
+        // The cut itself reads nothing of the caller: no pipe, no stream, no field (condition 1).
+        let ici = corps(&src, "    fn couper_ici() -> CoupeFaite {\n");
+        assert!(!ici.contains("stream") && !ici.contains("ipc::"), "{ici}");
     }
 }

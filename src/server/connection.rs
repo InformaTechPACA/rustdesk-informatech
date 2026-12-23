@@ -2881,6 +2881,17 @@ impl Connection {
             self.send_login_error(INFORMATECH_TERMINE).await;
             return false;
         }
+        // P4 (Scylla's condition 15): a cut of THIS access is still waiting for the server. Refused whatever the count
+        // says: when the cut could neither set a new password nor erase the access's state, the old password and the
+        // token are both still here once the marks are past. It ends when the record does: delivered (marked first,
+        // then the server's answer refuses) or replaced by a new opening. Residual, accepted (Scylla 23/12): four
+        // failures in a row, the new password, the state's erasure, the record's write to disk, then a service
+        // restart before delivery, leave no record and no count; the window had said « n'a pas pu être coupé ».
+        if crate::informatech_coupure::service::acces_coupe(&jeton) {
+            service::journal("login refused: a cut of this access is waiting");
+            self.send_login_error(INFORMATECH_TERMINE).await;
+            return false;
+        }
         match entree(&reponse, service::arret_local_en_attente(), service::maintenant_ms()) {
             Entree::Refus(r) => {
                 log::info!("informatech: login refused by the server's answer: {}", r.mot());

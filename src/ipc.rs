@@ -429,7 +429,8 @@ pub enum Data {
     /// service picks the password, the address and the token itself, so nothing from the caller reaches a write.
     #[cfg(windows)]
     InformatechCouper,
-    /// InformaTech C1 (P4): the service's answer to `InformatechCouper`, what the window then says.
+    /// InformaTech C1 (P4): the service's answer to `InformatechCouper`, what the window then says. The service
+    /// sends `Coupe` or `NonCoupe` only; `SansReponse` is the window's own, when this answer does not come in time.
     #[cfg(windows)]
     InformatechCoupeFaite(crate::informatech_coupure::CoupeFaite),
     /// InformaTech C1 (P4): the tray asks with None; the service answers Some(the last full day of the standing
@@ -1720,8 +1721,11 @@ pub async fn informatech_arreter_permanent() -> crate::informatech_acces::ArretF
     ArretFait::NonEcrit
 }
 
-/// InformaTech C1 (P4): the stop window asks the service to cut the access, and waits for what to say. No service, no
-/// answer within 15 s, or a pipe error: « not cut ».
+/// InformaTech C1 (P4): the stop window asks the service to cut the access, and waits for what to say. No service, or
+/// a pipe error before, at or after the send: « not cut ». The request left and the 15 s wait ran out: « sans
+/// réponse » (Yoda 23/12), the one answer the service never gives: the cut may be done, still running or failed.
+/// Closing the window, or this wait ending, cancels nothing: the service runs the cut in `spawn_blocking` and ends
+/// it whatever this pipe does (informatech_coupure.rs, test `the_cut_ends_whatever_the_pipe_does`).
 #[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 pub async fn informatech_couper_acces() -> crate::informatech_coupure::CoupeFaite {
@@ -1735,14 +1739,16 @@ pub async fn informatech_couper_acces() -> crate::informatech_coupure::CoupeFait
     }
     let fin = std::time::Instant::now() + ATTENTE;
     while let Some(reste) = fin.checked_duration_since(std::time::Instant::now()) {
-        match c.next_timeout(reste.as_millis().max(1) as u64).await {
-            Ok(Some(Data::InformatechCoupeFaite(fait))) => return fait,
+        match c.next_timeout2(reste.as_millis().max(1) as u64).await {
+            Some(Ok(Some(Data::InformatechCoupeFaite(fait)))) => return fait,
             // Anything else the service sends on this pipe is not the answer.
-            Ok(Some(_)) => continue,
-            _ => break,
+            Some(Ok(_)) => continue,
+            // The pipe broke: not the wait running out.
+            Some(Err(_)) => return CoupeFaite::NonCoupe,
+            None => break,
         }
     }
-    CoupeFaite::NonCoupe
+    CoupeFaite::SansReponse
 }
 
 #[tokio::main(flavor = "current_thread")]
