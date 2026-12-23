@@ -15,7 +15,10 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../common/informatech_identifiant.dart';
 import '../../models/platform_model.dart';
+
+part 'informatech_demande.dart';
 
 /// The tray starts the window with this argument first.
 const String kInformatechArgArret = '--informatech-arret';

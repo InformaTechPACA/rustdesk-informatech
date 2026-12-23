@@ -50,6 +50,42 @@ class ServerModel with ChangeNotifier {
 
   Timer? cmHiddenTimer;
 
+  /// InformaTech C1 (P4, SPEC §1): while the `--cm` shows the refusal message, whether the refused request was
+  /// verified. The client is gone by then; the window stays until the message closes (10 s, Esc or the cross).
+  bool? informatechRefus;
+
+  /// InformaTech C1 (P4, SPEC §1): the open request window's connection, if any (the engine opens one at a time).
+  Client? get informatechDemande =>
+      _clients.firstWhereOrNull((c) => c.informatechVerifiee != null && !c.authorized && !c.disconnected);
+
+  /// The `--cm` shows a window of Gon's instead of upstream's card: upstream must not size, hide or close it.
+  bool get informatechFenetre => informatechRefus != null || informatechDemande != null;
+
+  /// « Accepter »: upstream's answer, then upstream's card in its own place (P4 §2 « Pilule » replaces it).
+  void informatechAccepter(Client client) {
+    sendLoginResponse(client, true);
+    windowManager.setSizeAlignment(kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+  }
+
+  /// « Refuser », Esc or the cross: upstream's answer (the engine logs it and closes the connection), and the refusal
+  /// message in the same window.
+  void informatechRefuser(Client client) {
+    informatechRefus = client.informatechVerifiee ?? false;
+    sendLoginResponse(client, false);
+    notifyListeners();
+  }
+
+  /// The refusal message is over: what upstream does once the last client is gone (hide, then close).
+  void informatechFinRefus() {
+    if (informatechRefus == null) return;
+    informatechRefus = null;
+    notifyListeners();
+    if (desktopType == DesktopType.cm && _clients.isEmpty) {
+      hideCmWindow();
+      if (tabController.state.value.tabs.isEmpty) windowManager.close();
+    }
+  }
+
   final _wakelockKey = UniqueKey();
 
   bool get isStart => _isStart;
@@ -162,7 +198,8 @@ class ServerModel with ChangeNotifier {
           debugPrint("clients not match!");
           updateClientState(res);
         } else {
-          if (_clients.isEmpty) {
+          // InformaTech C1 (P4): never while the refusal message is shown.
+          if (_clients.isEmpty && informatechRefus == null) {
             hideCmWindow();
             if (_zeroClientLengthCounter++ == 12) {
               // 6 second
@@ -511,7 +548,7 @@ class ServerModel with ChangeNotifier {
     }
     if (desktopType == DesktopType.cm) {
       if (_clients.isEmpty) {
-        hideCmWindow();
+        if (informatechRefus == null) hideCmWindow();
       } else if (!hideCm) {
         showCmWindow();
       }
@@ -525,6 +562,8 @@ class ServerModel with ChangeNotifier {
   void addConnection(Map<String, dynamic> evt) {
     try {
       final client = Client.fromJson(jsonDecode(evt["client"]));
+      // InformaTech C1 (P4): a new request takes the window from an earlier refusal's message.
+      if (client.informatechVerifiee != null && !client.authorized) informatechRefus = null;
       if (client.authorized) {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(client.id));
         final index = _clients.indexWhere((c) => c.id == client.id);
@@ -713,7 +752,7 @@ class ServerModel with ChangeNotifier {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(id));
         parent.target?.invokeMethod("cancel_notification", id);
       }
-      if (desktopType == DesktopType.cm && _clients.isEmpty) {
+      if (desktopType == DesktopType.cm && _clients.isEmpty && informatechRefus == null) {
         hideCmWindow();
       }
       if (isAndroid) androidUpdatekeepScreenOn();
@@ -823,6 +862,9 @@ class Client {
   bool incomingVoiceCall = false;
   // InformaTech S-098b: the technician may copy from this PC's clipboard during this session.
   bool informatechPressePapiersClient = false;
+  // InformaTech C1 (R3, P4 §1): set while this row is a request window: true = verified (the server's name, no id
+  // line), false = not verified. Null = no window (upstream's card).
+  bool? informatechVerifiee;
 
   RxInt unreadChatMessageCount = 0.obs;
 
@@ -853,6 +895,7 @@ class Client {
     inVoiceCall = json['in_voice_call'];
     incomingVoiceCall = json['incoming_voice_call'];
     informatechPressePapiersClient = json['informatech_presse_papiers_client'] ?? false;
+    informatechVerifiee = json['informatech_verifiee'] as bool?;
   }
 
   Map<String, dynamic> toJson() {
@@ -879,6 +922,7 @@ class Client {
     data['in_voice_call'] = inVoiceCall;
     data['incoming_voice_call'] = incomingVoiceCall;
     data['informatech_presse_papiers_client'] = informatechPressePapiersClient;
+    data['informatech_verifiee'] = informatechVerifiee;
     return data;
   }
 
